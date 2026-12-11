@@ -1,82 +1,115 @@
-// The plugin's worker: lists and searches sessions, resumes one in the focused workspace, and
-// closes what it opened. Open peeks live in orca.storage because an idle worker is stopped.
-import type { HostMethods } from 'orca/host'
+// The plugin's worker: lists and searches sessions, maps each to the live Orca terminal running
+// it, sends a prompt into that terminal and reports the reply until the agent stops working.
 import type { OrcaWorkerApi } from 'orca/worker'
 import { fullTextSearch, showPanel } from './cli'
-import type { Peek, SessionRow } from './protocol'
+import type { SessionRow } from './protocol'
+import { sendRefusal } from './rules'
+import { replyLines, watchReply, type AgentState } from './watch'
 
-const PEEKS = 'peeks'
+export type LiveAgent = { terminalId: string; workspaceId: string; state: AgentState }
 
-/** Agents `agent.resume` accepts (host API 1.10). */
-export const RESUMABLE = new Set([
-  'claude', 'codebuddy', 'codex', 'qoder', 'qoder-cn', 'qwen-code', 'gemini', 'antigravity',
-  'opencode', 'opencode2', 'pi', 'mimo-code', 'droid', 'grok', 'devin', 'omp', 'prime-agent',
-  'copilot', 'cursor', 'kimi', 'muse', 'zcode', 'dsh', 'jcode', 'kiro', 'hermes'
-])
-type ResumableAgent = HostMethods['agent.resume']['params']['agent']
+/** Timing knobs; tests shrink them. */
+export const timing = {
+  intervalMs: 1500,
+  maxMs: 10 * 60_000,
+  graceMs: 8_000,
+  sleep: (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
+  now: () => Date.now()
+}
+
+/** Bumped on activate and deactivate so a stopping worker ends its watches. */
+let generation = 0
+
+export function deactivate(): void {
+  generation++
+}
 
 function fail(code: string, message: string): Error {
   return Object.assign(new Error(message), { code })
 }
 
-function codeOf(error: unknown): string | undefined {
-  return typeof error === 'object' && error !== null && 'code' in error
-    ? String((error as { code: unknown }).code)
-    : undefined
-}
-
 export default function activate(orca: OrcaWorkerApi): void {
   const call = orca.host.call.bind(orca.host)
+  const myGeneration = ++generation
+  /** Newest watch per terminal; an older one stops when a new prompt goes to the same terminal. */
+  const watches = new Map<string, number>()
+  let watchSeq = 0
 
-  async function readPeeks(): Promise<Peek[]> {
-    const value = await orca.storage.get(PEEKS)
-    return Array.isArray(value) ? (value as unknown as Peek[]) : []
-  }
-
-  async function writePeeks(peeks: Peek[]): Promise<Peek[]> {
-    await orca.storage.set(PEEKS, peeks as unknown as Parameters<typeof orca.storage.set>[1])
-    orca.panels.post('peeks.changed', { peeks })
-    return peeks
-  }
-
-  async function workspaceNames(): Promise<Map<string, string>> {
-    const names = new Map<string, string>()
+  async function workspaces(): Promise<{ id: string; name: string; busy: boolean }[]> {
     try {
-      const { workspaces } = await call('workspace.list', {})
-      for (const ws of workspaces) names.set(ws.id, ws.name)
+      const { workspaces } = await call('workspace.list', { includeStatus: true })
+      return workspaces.map((ws) => ({
+        id: ws.id,
+        name: ws.name,
+        busy: ws.status ? ws.status.terminalCount > 0 : true
+      }))
     } catch (error) {
       orca.log(`workspace.list failed: ${String(error)}`)
+      return []
     }
-    return names
   }
 
-  async function terminalExists(workspaceId: string, terminalId: string): Promise<boolean> {
-    try {
-      const { terminals } = await call('terminal.list', { workspaceId })
-      return terminals.some((t) => t.id === terminalId)
-    } catch {
-      return false
-    }
+  async function agentsIn(workspaceId: string) {
+    return (await call('agents.list', { workspaceId })).agents
+  }
+
+  /** sessionId -> the live terminal running it, across every workspace with terminals. */
+  async function liveAgents(list: { id: string; busy: boolean }[]): Promise<Map<string, LiveAgent>> {
+    const live = new Map<string, LiveAgent>()
+    // agents.list takes a workspaceId from host API 1.10; before that only the focused one answers.
+    const targets = orca.api.minor >= 10 ? list.filter((ws) => ws.busy).map((ws) => ws.id) : [null]
+    await Promise.all(
+      targets.map(async (workspaceId) => {
+        try {
+          const agents = workspaceId ? await agentsIn(workspaceId) : (await call('agents.list', {})).agents
+          const wsId = workspaceId ?? (await call('workspace.readContext', {}))?.workspaceId ?? ''
+          for (const agent of agents) {
+            if (agent.sessionId && agent.terminalId) {
+              live.set(agent.sessionId, { terminalId: agent.terminalId, workspaceId: wsId, state: agent.state })
+            }
+          }
+        } catch (error) {
+          orca.log(`agents.list(${workspaceId ?? 'focused'}) failed: ${String(error)}`)
+        }
+      })
+    )
+    return live
   }
 
   async function listSessions(): Promise<{ sessions: SessionRow[]; truncated: boolean }> {
-    const [{ sessions, truncated }, names] = await Promise.all([
+    const [{ sessions, truncated }, wsList] = await Promise.all([
       call('agent.listSessions', {}),
-      workspaceNames()
+      workspaces()
     ])
+    const names = new Map(wsList.map((ws) => [ws.id, ws.name]))
+    const live = await liveAgents(wsList)
     return {
       truncated,
-      sessions: sessions.map((s) => ({
-        sessionId: s.sessionId,
-        agent: s.agent,
-        title: s.title,
-        workspaceId: s.workspaceId,
-        workspaceName: s.workspaceId ? (names.get(s.workspaceId) ?? null) : null,
-        branch: s.branch,
-        updatedAt: s.updatedAt,
-        running: s.running
-      }))
+      sessions: sessions.map((s) => {
+        const agent = live.get(s.sessionId)
+        return {
+          sessionId: s.sessionId,
+          agent: s.agent,
+          title: s.title,
+          workspaceId: s.workspaceId,
+          workspaceName: s.workspaceId ? (names.get(s.workspaceId) ?? null) : null,
+          branch: s.branch,
+          updatedAt: s.updatedAt,
+          terminalId: agent?.terminalId ?? null,
+          terminalWorkspaceId: agent?.workspaceId ?? null,
+          state: agent?.state ?? null
+        }
+      })
     }
+  }
+
+  async function stateOf(workspaceId: string, terminalId: string) {
+    const agent = (await agentsIn(workspaceId)).find((a) => a.terminalId === terminalId)
+    return agent ? { sessionId: agent.sessionId ?? null, state: agent.state } : null
+  }
+
+  async function readTerminal(terminalId: string): Promise<string[]> {
+    return (await call('terminal.read', { terminalId, maxLines: 400 })).lines
   }
 
   orca.panels.handle('sessions.list', () => listSessions())
@@ -87,14 +120,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     try {
       hits = await fullTextSearch(query.trim())
     } catch (error) {
+      orca.log(`orca search failed: ${String(error)}`)
       return { ok: false, sessions: [], error: error instanceof Error ? error.message : String(error) }
     }
-    // Join with history so workspace and the running flag match the plain list.
+    // Join with history so workspace and the live terminal match the plain list.
     const known = new Map<string, SessionRow>()
     try {
       for (const row of (await listSessions()).sessions) known.set(row.sessionId, row)
     } catch (error) {
-      orca.log(`agent.listSessions failed during full-text join: ${String(error)}`)
+      orca.log(`session list failed during full-text join: ${String(error)}`)
     }
     const seen = new Set<string>()
     const sessions: SessionRow[] = []
@@ -110,95 +144,57 @@ export default function activate(orca: OrcaWorkerApi): void {
         workspaceName: base?.workspaceName ?? (hit.cwd ? hit.cwd.split('/').pop() || null : null),
         branch: base?.branch ?? hit.branch ?? null,
         updatedAt: base?.updatedAt ?? (hit.updatedAt ? Date.parse(hit.updatedAt) : 0),
-        running: base?.running ?? false,
+        terminalId: base?.terminalId ?? null,
+        terminalWorkspaceId: base?.terminalWorkspaceId ?? null,
+        state: base?.state ?? null,
         snippet: hit.evidence?.snippet
       })
     }
     return { ok: true, sessions }
   })
 
-  orca.panels.handle('peek.open', async ({ sessionId, agent, title }) => {
-    if (!RESUMABLE.has(agent)) throw fail('invalid_params', `Orca cannot resume ${agent} sessions by id.`)
+  orca.panels.handle('origin.read', async () => {
     const context = await call('workspace.readContext', {})
-    if (!context?.workspaceId) throw fail('action_failed', 'Focus a workspace first: the session opens there.')
-
-    const { terminalId, started } = await call('agent.resume', {
-      workspaceId: context.workspaceId,
-      agent: agent as ResumableAgent,
-      sessionId
-    })
-    const focus = await call('terminal.focus', { terminalId }).catch((error: unknown) => {
-      orca.log(`terminal.focus failed: ${String(error)}`)
-      return { focused: false }
-    })
-
-    const peeks = (await readPeeks()).filter((p) => p.terminalId !== terminalId)
-    const peek: Peek = {
-      terminalId,
-      sessionId,
-      agent,
-      title,
-      // A session already running may live in another workspace; the id is what we know.
-      workspaceId: context.workspaceId,
-      owned: started,
-      returnWorkspaceId: context.workspaceId,
-      openedAt: Date.now()
-    }
-    await writePeeks([...peeks, peek])
-    const where = started ? 'Opened' : 'Already running: focused its terminal'
-    return { peek, note: focus.focused ? where : `${where} (focus did not move)` }
+    return { workspaceId: context?.workspaceId ?? null }
   })
 
-  orca.panels.handle('peek.close', async ({ terminalId }) => {
-    const peeks = await readPeeks()
-    const peek = peeks.find((p) => p.terminalId === terminalId)
-    if (!peek) throw fail('invalid_params', 'That peek is no longer listed.')
-    const rest = peeks.filter((p) => p.terminalId !== terminalId)
-
-    let closed = false
-    let note: string
-    if (peek.owned) {
-      // terminal.close accepts terminals of the focused workspace: make sure it is focused.
-      const context = await call('workspace.readContext', {})
-      if (context?.workspaceId !== peek.workspaceId) {
-        await call('workspace.open', { workspaceId: peek.workspaceId })
-      }
-      try {
-        await call('terminal.close', { terminalId })
-        closed = true
-        note = 'Closed'
-      } catch (error) {
-        if (codeOf(error) === 'action_failed' && !(await terminalExists(peek.workspaceId, terminalId))) {
-          note = 'Already closed'
-        } else {
-          throw error
-        }
-      }
-    } else {
-      // Never close a session that was running before the peek: just stop tracking it.
-      note = 'Left running (it was open before the peek)'
-    }
-
-    if (peek.returnWorkspaceId) {
-      const context = await call('workspace.readContext', {})
-      if (context?.workspaceId !== peek.returnWorkspaceId) {
-        await call('workspace.open', { workspaceId: peek.returnWorkspaceId }).catch((error: unknown) =>
-          orca.log(`workspace.open failed: ${String(error)}`)
-        )
-      }
-    }
-    await writePeeks(rest)
-    return { closed, note }
+  orca.panels.handle('peek.read', async ({ terminalId, workspaceId }) => {
+    const live = await stateOf(workspaceId, terminalId)
+    return { lines: replyLines(await readTerminal(terminalId), ''), state: live?.state ?? null }
   })
 
-  orca.panels.handle('peeks.list', async () => {
-    const peeks = await readPeeks()
-    const live: Peek[] = []
-    for (const peek of peeks) {
-      if (await terminalExists(peek.workspaceId, peek.terminalId)) live.push(peek)
-    }
-    if (live.length !== peeks.length) await writePeeks(live)
-    return { peeks: live }
+  orca.panels.handle('peek.send', async (input) => {
+    const { sessionId, terminalId, workspaceId, prompt, originWorkspaceId } = input
+    if (!prompt.trim()) throw fail('invalid_params', 'Type a prompt first.')
+    // Re-check against Orca now, not what the panel last saw.
+    const live = await stateOf(workspaceId, terminalId)
+    const refusal = sendRefusal({ live, sessionId, workspaceId }, originWorkspaceId, input.force === true)
+    if (refusal) throw fail(refusal.code, refusal.message)
+
+    const { accepted } = await call('terminal.sendText', { terminalId, text: prompt, enter: true })
+    if (!accepted) throw fail('action_failed', 'Orca did not accept the text for that terminal.')
+
+    const seq = ++watchSeq
+    watches.set(terminalId, seq)
+    void watchReply({
+      readState: async () => (await stateOf(workspaceId, terminalId))?.state ?? 'gone',
+      readLines: async () => replyLines(await readTerminal(terminalId), prompt),
+      report: (update) => orca.panels.post('peek.output', { ...update, terminalId }),
+      cancelled: () => generation !== myGeneration || watches.get(terminalId) !== seq,
+      sleep: timing.sleep,
+      now: timing.now,
+      intervalMs: timing.intervalMs,
+      maxMs: timing.maxMs,
+      graceMs: timing.graceMs
+    })
+      .catch((error: unknown) => {
+        orca.log(`watch ${terminalId} failed: ${String(error)}`)
+        orca.panels.post('peek.output', { terminalId, lines: [], state: null, phase: 'gone' })
+      })
+      .finally(() => {
+        if (watches.get(terminalId) === seq) watches.delete(terminalId)
+      })
+    return { sent: true }
   })
 
   orca.commands.register('session-peek.show', async () => {

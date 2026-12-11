@@ -2,10 +2,11 @@
 
 An Orca plugin for a quick look at another agent session without leaving the one you are in.
 
-- **Search** every session in Orca's Agent Session History (Claude, Codex and the rest). The list filters as you type on title, agent, workspace and branch, newest first, and shows when each was last active and whether it is running.
-- **Full text** (switch in the panel): press Enter to search session contents with `orca search`.
-- **Open** a result: it resumes in the workspace you have focused and takes focus. If the session already runs in an Orca terminal, that terminal is focused instead of starting a second copy.
-- **Close** it from the panel's "Open peeks" list. Focus goes back to the workspace you started from. A session that was already running before the peek is never closed; its button says "Done" and only removes it from the list.
+- **Search** every session in Orca's Agent Session History (Claude, Codex and the rest). The list filters as you type on title, agent, workspace and branch, newest first. Each row shows when it was last active and its live state, or "not running".
+- **Full text** (switch in the panel): searches session contents with `orca search` as you type (3+ characters).
+- **Prompt a live session.** Pick a session that runs in an Orca terminal: the panel shows its newest output and a prompt box. Send types the prompt into that terminal and presses Enter. Nothing is resumed and no tab opens; sessions that are not running cannot be picked.
+- **Read the reply** in the panel. It re-reads the terminal every 1.5 s until the agent stops working (done, or waiting on a person), for at most 10 minutes. Send a follow-up from the same box.
+- **Guards.** A send is refused while the agent is mid-turn unless you tick "Send anyway". Sessions in the workspace you opened the panel from are never prompted, in case one is your own.
 
 ## Shortcut
 
@@ -18,13 +19,12 @@ All of these are approved together when the plugin is enabled.
 | Capability | Used for |
 |---|---|
 | `history:read` | List past sessions (`agent.listSessions`) |
-| `agent:launch` | Resume a session (`agent.resume`) |
-| `workspace:read` | Focused workspace, workspace names, whether a peek terminal still exists |
-| `workspace:write` | Focus the peek terminal, switch back to the original workspace |
-| `terminal:send` | Close a peek terminal (`terminal.close`). The capability also allows typing into terminals; this plugin never does |
-| `storage:own` | Remember open peeks across worker restarts |
+| `workspace:read` | Workspaces and their names, the focused workspace |
+| `agent:read` | Which terminal runs which session, and its state (`agents.list`) |
+| `terminal:send` | Type the prompt and press Enter (`terminal.sendText`) |
+| `terminal:read` | Read the reply (`terminal.read`) |
 
-It is a `trusted-worker` plugin: the worker is a Node process with your user's access. It runs the Orca CLI (`/Applications/Orca.app/Contents/Resources/bin/orca`, or `$ORCA_CLI`) for full-text search and to show the panel.
+It is a `trusted-worker` plugin: the worker is a Node process with your user's access. It runs the Orca CLI (`/Applications/Orca.app/Contents/Resources/bin/orca`, or `$ORCA_CLI`) for full-text search and to show the panel. It never starts, resumes or closes a session.
 
 ## Install
 
@@ -46,7 +46,7 @@ orca plugin dev watch . --check
 ## Known limits
 
 - **Sidebar panel, not a floating overlay.** Orca plugins cannot draw a floating window.
-- **Focus goes back to the workspace, not the exact terminal.** Orca's API does not say which terminal was focused, so closing a peek returns to the original workspace and Orca picks the pane.
-- **The shortcut runs a CLI command.** The plugin API cannot open a panel, so the command runs `orca plugin open local.session-peek --panel peek`. If the plugin is installed under another key, such as from a Git URL, the shortcut fails; open the panel from the sidebar instead.
-- **Agents.** Only agents that `agent.resume` accepts can be opened. Others show an error.
+- **The origin guard is per workspace.** Orca's API does not say which terminal is focused, so every session in the workspace focused when the panel opened is blocked, not just the one you were typing in. Open the panel from another workspace to prompt those.
+- **Output is the terminal's text.** The reply is the newest 80 lines after the prompt's echo, with the agent's interface drawn as text.
+- **The shortcut runs a CLI command.** The plugin API cannot open a panel, so the command runs `orca plugin open local.session-peek --panel peek`. Under another install key the shortcut fails; open the panel from the sidebar instead.
 - **Other machines.** History and full-text search cover this machine only.

@@ -10,7 +10,9 @@ const row = (over: Partial<SessionRow>): SessionRow => ({
   workspaceName: null,
   branch: null,
   updatedAt: 0,
-  running: false,
+  terminalId: null,
+  terminalWorkspaceId: null,
+  state: null,
   ...over
 })
 

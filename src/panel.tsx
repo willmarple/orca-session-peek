@@ -1,9 +1,11 @@
-// Session Peek panel: search sessions, open one in the focused workspace, close it again.
+// Session Peek panel: search sessions, pick a live one, prompt it and read its reply here.
 import {
   atom,
   Badge,
   Button,
   Callout,
+  Checkbox,
+  CodeView,
   derived,
   EmptyState,
   Heading,
@@ -19,10 +21,12 @@ import {
   Stack,
   Switch,
   Text,
+  Textarea,
   type PanelContext
 } from 'orca'
 import { filterSessions } from './filter'
-import type { Peek, SessionRow } from './protocol'
+import type { SessionRow } from './protocol'
+import type { WatchUpdate } from './watch'
 
 const SHOWN = 100
 
@@ -31,12 +35,20 @@ const truncated = atom(false)
 const query = atom('query', '')
 const fullTextOn = atom('fullText', false, { persist: 'plugin' })
 const fullTextHits = atom<SessionRow[] | null>(null)
-const busy = atom(false)
-const message = atom<{ tone: 'neutral' | 'danger'; text: string } | null>(null)
-const peeks = atom<Peek[]>([])
+const searching = atom(false)
+let searchSeq = 0
+const message = atom<{ tone: 'neutral' | 'danger' | 'warning'; text: string } | null>(null)
+const origin = atom<string | null>(null)
+
+const selected = atom<SessionRow | null>(null)
+const prompt = atom('prompt', '')
+const force = atom(false)
+const sending = atom(false)
+const output = atom<WatchUpdate | null>(null)
 
 const visible = derived(() => {
-  if (read(fullTextOn)) return read(fullTextHits) ?? []
+  const hits = read(fullTextHits)
+  if (read(fullTextOn) && hits) return hits
   return filterSessions(read(sessions) ?? [], read(query))
 })
 
@@ -49,6 +61,8 @@ async function refresh(): Promise<void> {
     const answer = await plugin.request('sessions.list')
     set(sessions, answer.sessions)
     set(truncated, answer.truncated)
+    const current = read(selected)
+    if (current) set(selected, answer.sessions.find((s) => s.sessionId === current.sessionId) ?? current)
   } catch (error) {
     set(sessions, [])
     set(message, { tone: 'danger', text: `Could not list sessions: ${errorText(error)}` })
@@ -56,66 +70,110 @@ async function refresh(): Promise<void> {
 }
 
 async function runFullText(text: string): Promise<void> {
-  if (!text.trim()) {
+  const seq = ++searchSeq
+  if (text.trim().length < 3) {
     set(fullTextHits, null)
     return
   }
-  set(busy, true)
+  set(searching, true)
   try {
     const answer = await plugin.request('sessions.fulltext', { query: text })
+    if (seq !== searchSeq) return
     set(fullTextHits, answer.sessions)
     set(message, answer.ok ? null : { tone: 'danger', text: `Full-text search failed: ${answer.error}` })
   } catch (error) {
-    set(message, { tone: 'danger', text: `Full-text search failed: ${errorText(error)}` })
+    if (seq === searchSeq) set(message, { tone: 'danger', text: `Full-text search failed: ${errorText(error)}` })
   } finally {
-    set(busy, false)
+    if (seq === searchSeq) set(searching, false)
   }
 }
 
-async function open(row: SessionRow): Promise<void> {
-  set(busy, true)
+function inOrigin(row: SessionRow): boolean {
+  const from = read(origin)
+  return !!from && row.terminalWorkspaceId === from
+}
+
+async function pick(row: SessionRow): Promise<void> {
+  set(selected, row)
+  set(force, false)
+  set(output, null)
+  set(message, null)
+  if (!row.terminalId || !row.terminalWorkspaceId) return
   try {
-    const answer = await plugin.request('peek.open', {
-      sessionId: row.sessionId,
-      agent: row.agent,
-      title: row.title
+    const answer = await plugin.request('peek.read', {
+      terminalId: row.terminalId,
+      workspaceId: row.terminalWorkspaceId
     })
-    set(message, { tone: 'neutral', text: `${answer.note}: ${row.title}` })
+    set(output, { lines: answer.lines, state: answer.state, phase: 'idle' })
   } catch (error) {
-    set(message, { tone: 'danger', text: `Could not open: ${errorText(error)}` })
-  } finally {
-    set(busy, false)
+    set(message, { tone: 'danger', text: `Could not read the terminal: ${errorText(error)}` })
   }
 }
 
-async function close(peek: Peek): Promise<void> {
+async function send(): Promise<void> {
+  const row = read(selected)
+  const text = read(prompt)
+  if (!row?.terminalId || !row.terminalWorkspaceId || !text.trim()) return
+  set(sending, true)
   try {
-    const answer = await plugin.request('peek.close', { terminalId: peek.terminalId })
-    set(message, { tone: 'neutral', text: `${answer.note}: ${peek.title}` })
+    await plugin.request('peek.send', {
+      sessionId: row.sessionId,
+      terminalId: row.terminalId,
+      workspaceId: row.terminalWorkspaceId,
+      prompt: text,
+      originWorkspaceId: read(origin),
+      force: read(force)
+    })
+    set(prompt, '')
+    set(force, false)
+    set(message, null)
+    set(output, { lines: read(output)?.lines ?? [], state: 'working', phase: 'running' })
   } catch (error) {
-    set(message, { tone: 'danger', text: `Could not close: ${errorText(error)}` })
+    const code = (error as { code?: string }).code
+    set(message, { tone: code === 'conflict' ? 'warning' : 'danger', text: errorText(error) })
+  } finally {
+    set(sending, false)
   }
 }
 
 export function setup(ctx: PanelContext): void {
-  ctx.subscriptions.push(plugin.on('peeks.changed', (payload) => set(peeks, payload.peeks)))
-  void refresh()
+  ctx.subscriptions.push(
+    plugin.on('peek.output', (payload) => {
+      if (payload.terminalId !== read(selected)?.terminalId) return
+      set(output, { lines: payload.lines.length ? payload.lines : (read(output)?.lines ?? []), state: payload.state, phase: payload.phase })
+      if (payload.phase !== 'running') void refresh()
+    })
+  )
+  // Remember where the panel was opened from: sessions there are never prompted.
   void plugin
-    .request('peeks.list')
-    .then((answer) => set(peeks, answer.peeks))
+    .request('origin.read')
+    .then((answer) => set(origin, answer.workspaceId))
     .catch(() => undefined)
+  void refresh()
+}
+
+function stateBadge(row: SessionRow) {
+  if (!row.terminalId) return <Badge tone="neutral">not running</Badge>
+  const tone = row.state === 'working' ? 'accent' : row.state === 'done' ? 'success' : 'warning'
+  return <Badge tone={tone}>{row.state ?? 'live'}</Badge>
 }
 
 function SessionItem(row: SessionRow) {
   const where = [row.agent, row.workspaceName, row.branch].filter(Boolean).join(' · ')
   return (
-    <ListItem key={row.sessionId} title={row.title || '(untitled)'} icon="agent" onPress={() => open(row)}>
+    <ListItem
+      key={row.sessionId}
+      title={row.title || '(untitled)'}
+      icon="agent"
+      disabled={!row.terminalId}
+      onPress={() => pick(row)}
+    >
       <Row gap="xs" wrap>
         <Text muted size="xs" truncate>
           {where}
         </Text>
         <RelativeTime at={row.updatedAt} format="short" muted />
-        {row.running ? <Badge tone="success">running</Badge> : null}
+        {stateBadge(row)}
       </Row>
       {row.snippet ? (
         <Text muted size="xs" truncate>
@@ -126,30 +184,83 @@ function SessionItem(row: SessionRow) {
   )
 }
 
-function PeekItem(peek: Peek) {
+function Conversation(row: SessionRow) {
+  const out = read(output)
+  const blocked = inOrigin(row)
+  const working = (out?.phase === 'running' ? out.state : row.state) === 'working'
+  const phaseText =
+    out?.phase === 'running' ? 'Waiting for the reply…'
+    : out?.phase === 'timeout' ? 'Stopped watching after 10 minutes; the agent may still be working.'
+    : out?.phase === 'gone' ? 'The terminal no longer runs this agent.'
+    : null
   return (
-    <Row key={peek.terminalId} justify="between" gap="sm">
-      <Stack gap="none">
-        <Text size="sm" truncate>
-          {peek.title || peek.sessionId}
-        </Text>
+    <Stack gap="sm">
+      <Row justify="between">
+        <Heading level={3}>{row.title || row.sessionId}</Heading>
+        <Button size="sm" variant="ghost" icon="close" onPress={() => set(selected, null)}>
+          Back
+        </Button>
+      </Row>
+      <Row gap="xs">
         <Text muted size="xs">
-          {peek.agent} · {peek.owned ? 'opened by peek' : 'was already running'}
+          {[row.agent, row.workspaceName].filter(Boolean).join(' · ')}
         </Text>
-      </Stack>
-      <Button size="sm" variant="outline" icon={peek.owned ? 'close' : 'next'} onPress={() => close(peek)}>
-        {peek.owned ? 'Close' : 'Done'}
-      </Button>
-    </Row>
+        {stateBadge(row)}
+      </Row>
+      {blocked ? (
+        <Callout tone="warning" title="Not promptable from here">
+          <Text size="sm">
+            This session runs in the workspace you opened the panel from, so it may be your own. Open the panel from another workspace to prompt it.
+          </Text>
+        </Callout>
+      ) : null}
+      {out && out.lines.length ? (
+        <CodeView label="Newest output" code={out.lines.join('\n')} wrap maxHeight="lg" />
+      ) : null}
+      {phaseText ? (
+        <Row gap="xs">
+          {out?.phase === 'running' ? <Spinner label="Watching" labelHidden /> : null}
+          <Text muted size="xs">{phaseText}</Text>
+        </Row>
+      ) : null}
+      {blocked ? null : (
+        <Stack gap="xs">
+          <Textarea
+            label="Prompt"
+            rows={3}
+            placeholder="Sent into the session's terminal, then Enter"
+            value={read(prompt)}
+            onChange={(value) => set(prompt, value)}
+          />
+          {working ? (
+            <Checkbox
+              label="Send anyway"
+              description="The agent is mid-turn; sending now interrupts or queues behind it."
+              checked={read(force)}
+              onChange={(checked) => set(force, checked)}
+            />
+          ) : null}
+          <Row gap="xs">
+            <Button
+              icon="play"
+              disabled={read(sending) || !read(prompt).trim() || (working && !read(force))}
+              onPress={send}
+            >
+              Send
+            </Button>
+          </Row>
+        </Stack>
+      )}
+    </Stack>
   )
 }
 
 export default function Panel() {
   const all = read(sessions)
   const rows = read(visible)
-  const open = read(peeks)
   const note = read(message)
   const ft = read(fullTextOn)
+  const current = read(selected)
   return (
     <Stack gap="md">
       <Row justify="between">
@@ -159,53 +270,53 @@ export default function Panel() {
         </Button>
       </Row>
 
-      {open.length ? (
-        <Stack gap="sm">
-          <Text weight="semibold" size="sm">
-            Open peeks
-          </Text>
-          {open.map(PeekItem)}
-        </Stack>
-      ) : null}
-
-      <Input
-        label="Search sessions"
-        labelHidden
-        type="search"
-        placeholder={ft ? 'Full text: press Enter to search' : 'Filter by title, agent, workspace, branch'}
-        value={read(query)}
-        onChange={(value) => set(query, value)}
-        onSubmit={(value) => (ft ? runFullText(value) : undefined)}
-      />
-      <Switch
-        label="Search full text (orca search)"
-        checked={ft}
-        onChange={(checked) => {
-          set(fullTextOn, checked)
-          set(fullTextHits, null)
-          if (checked) void runFullText(read(query))
-        }}
-      />
-
       {note ? (
-        <Callout tone={note.tone === 'danger' ? 'danger' : 'neutral'}>
+        <Callout tone={note.tone}>
           <Text size="sm">{note.text}</Text>
         </Callout>
       ) : null}
-      {read(busy) ? <Spinner label="Working" /> : null}
 
-      {all === null ? (
-        <Spinner label="Loading sessions" />
-      ) : rows.length === 0 ? (
-        <EmptyState icon="search" title="No sessions match" />
+      {current ? (
+        Conversation(current)
       ) : (
-        <List label="Sessions">{rows.slice(0, SHOWN).map(SessionItem)}</List>
+        <Stack gap="sm">
+          <Input
+            label="Search sessions"
+            labelHidden
+            type="search"
+            placeholder={ft ? 'Search session text (3+ characters)' : 'Filter by title, agent, workspace, branch'}
+            value={read(query)}
+            onChange={(value) => {
+              set(query, value)
+              if (read(fullTextOn)) void runFullText(value)
+            }}
+            onSubmit={(value) => (read(fullTextOn) ? runFullText(value) : undefined)}
+          />
+          <Switch
+            label="Search full text"
+            checked={ft}
+            onChange={(checked) => {
+              set(fullTextOn, checked)
+              set(fullTextHits, null)
+              if (checked) void runFullText(read(query))
+            }}
+          />
+          {read(searching) ? <Spinner label="Searching" /> : null}
+          {all === null ? (
+            <Spinner label="Loading sessions" />
+          ) : rows.length === 0 ? (
+            <EmptyState icon="search" title="No sessions match" />
+          ) : (
+            <List label="Sessions">{rows.slice(0, SHOWN).map(SessionItem)}</List>
+          )}
+          <Text muted size="xs">
+            {rows.length > SHOWN ? `Showing ${SHOWN} of ${rows.length}. ` : ''}
+            {read(truncated) ? 'Orca returned a partial history. ' : ''}
+            {ft && !read(fullTextHits) ? 'Type 3+ characters to search session text. ' : ''}
+            Only sessions running in an Orca terminal can be prompted.
+          </Text>
+        </Stack>
       )}
-      <Text muted size="xs">
-        {rows.length > SHOWN ? `Showing ${SHOWN} of ${rows.length}. ` : ''}
-        {read(truncated) ? 'Orca returned a partial history. ' : ''}
-        Opens in the focused workspace.
-      </Text>
     </Stack>
   )
 }

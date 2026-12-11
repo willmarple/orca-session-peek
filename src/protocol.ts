@@ -1,4 +1,5 @@
 // The panel <-> worker contract, declared once: src/panel.tsx and src/worker.ts both read it.
+import type { AgentState, WatchUpdate } from './watch'
 
 /** One agent session as the panel lists it. */
 export type SessionRow = {
@@ -9,46 +10,49 @@ export type SessionRow = {
   workspaceName: string | null
   branch: string | null
   updatedAt: number
-  running: boolean
+  /** The live Orca terminal running this session, or null when none does (not promptable). */
+  terminalId: string | null
+  /** Workspace that terminal lives in. */
+  terminalWorkspaceId: string | null
+  state: AgentState | null
   /** Full-text matches only: the matching passage. */
   snippet?: string
 }
 
-/** A session this plugin brought up, listed in the panel until it is closed. */
-export type Peek = {
-  terminalId: string
-  sessionId: string
-  agent: string
-  title: string
-  /** Workspace the peek terminal lives in. */
-  workspaceId: string
-  /** True when this plugin started the terminal (agent.resume `started`); only those are closed. */
-  owned: boolean
-  /** Workspace that was focused when the peek opened, refocused on close. */
-  returnWorkspaceId: string | null
-  openedAt: number
-}
-
 declare module 'orca' {
   interface PluginRequests {
-    /** Every session in Agent Session History, newest first. */
+    /** Every session in Agent Session History, newest first, with its live terminal if any. */
     'sessions.list': { output: { sessions: SessionRow[]; truncated: boolean } }
     /** Full-text search through `orca search`, best match first. */
     'sessions.fulltext': {
       input: { query: string }
       output: { ok: boolean; sessions: SessionRow[]; error?: string }
     }
-    /** Resumes a session in the focused workspace (or focuses it if it already runs). */
-    'peek.open': {
-      input: { sessionId: string; agent: string; title: string }
-      output: { peek: Peek; note: string }
+    /** The workspace focused now: sessions there are never prompted (it may be the caller's own). */
+    'origin.read': { output: { workspaceId: string | null } }
+    /**
+     * Types `prompt` into the session's live terminal and presses Enter, then watches the reply
+     * (posted as `peek.output`). Refused with `conflict` while the agent is working unless
+     * `force`, and with `not_permitted` for a terminal in the origin workspace.
+     */
+    'peek.send': {
+      input: {
+        sessionId: string
+        terminalId: string
+        workspaceId: string
+        prompt: string
+        originWorkspaceId: string | null
+        force?: boolean
+      }
+      output: { sent: boolean }
     }
-    /** Closes a peek this plugin opened (or forgets one it only focused) and refocuses. */
-    'peek.close': { input: { terminalId: string }; output: { closed: boolean; note: string } }
-    /** Open peeks, with ones whose terminal is gone dropped. */
-    'peeks.list': { output: { peeks: Peek[] } }
+    /** Reads the newest output of a live session once, without sending anything. */
+    'peek.read': {
+      input: { terminalId: string; workspaceId: string }
+      output: { lines: string[]; state: AgentState | null }
+    }
   }
   interface PluginPanelEvents {
-    'peeks.changed': { peeks: Peek[] }
+    'peek.output': WatchUpdate & { terminalId: string }
   }
 }

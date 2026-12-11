@@ -1,57 +1,79 @@
-import { afterEach, assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
+import { afterEach, assert, hostError, mockHost, mount, test, type TestPanel } from 'orca/testing'
 import * as panelModule from './panel'
 import type { SessionRow } from './protocol'
 
-const rows: SessionRow[] = [
-  { sessionId: 'a', agent: 'claude', title: 'Fix login', workspaceId: 'w1', workspaceName: 'web', branch: 'main', updatedAt: 1, running: false },
-  { sessionId: 'b', agent: 'codex', title: 'Docs pass', workspaceId: 'w2', workspaceName: 'docs', branch: null, updatedAt: 2, running: true }
+const row = (over: Partial<SessionRow>): SessionRow => ({
+  sessionId: 's', agent: 'claude', title: 't', workspaceId: 'w', workspaceName: 'web', branch: null,
+  updatedAt: 1, terminalId: null, terminalWorkspaceId: null, state: null, ...over
+})
+const rows = [
+  row({ sessionId: 'a', title: 'Fix login', terminalId: 't1', terminalWorkspaceId: 'w2', state: 'done', updatedAt: 2 }),
+  row({ sessionId: 'b', title: 'Docs pass', updatedAt: 1 }),
+  row({ sessionId: 'c', title: 'My own', terminalId: 't3', terminalWorkspaceId: 'w1', state: 'done' })
 ]
 
 let view: TestPanel | undefined
 afterEach(() => view?.unmount())
 
-test('filters the list as you type and opens a pick', async () => {
-  const opened: unknown[] = []
-  const host = mockHost({
+function host(requests: Record<string, (input: any) => unknown> = {}) {
+  return mockHost({
     requests: {
       'sessions.list': () => ({ sessions: rows, truncated: false }),
-      'peeks.list': () => ({ peeks: [] }),
-      'peek.open': (input) => {
-        opened.push(input)
-        return {
-          peek: { terminalId: 't', sessionId: input.sessionId, agent: input.agent, title: input.title, workspaceId: 'w1', owned: true, returnWorkspaceId: 'w1', openedAt: 0 },
-          note: 'Opened'
-        }
-      }
-    }
+      'origin.read': () => ({ workspaceId: 'w1' }),
+      'peek.read': () => ({ lines: ['earlier output'], state: 'done' }),
+      ...requests
+    } as never
   })
-  view = await mount(panelModule, { host })
-  assert.ok(view.find({ testId: 'b' }))
+}
+
+test('filters as you type; a not-running session cannot be picked', async () => {
+  view = await mount(panelModule, { host: host() })
   await view.type({ label: 'Search sessions' }, 'login')
   assert.equal(view.find({ testId: 'b' }), null)
+  await view.type({ label: 'Search sessions' }, '', { replace: true })
+  await view.press({ testId: 'b' }).catch(() => undefined)
+  assert.equal(view.find({ label: 'Prompt' }), null)
+  assert.deepEqual(view.errors, [])
+})
+
+test('pick a live session, send a prompt, show the reply as it streams', async () => {
+  const sent: unknown[] = []
+  view = await mount(panelModule, {
+    host: host({
+      'peek.send': (input: unknown) => {
+        sent.push(input)
+        return { sent: true }
+      }
+    })
+  })
   await view.press({ testId: 'a' })
-  assert.deepEqual(opened, [{ sessionId: 'a', agent: 'claude', title: 'Fix login' }])
+  assert.ok(view.find({ label: 'Newest output' }))
+  await view.type({ label: 'Prompt' }, 'status?')
+  await view.press({ role: 'button', text: 'Send' })
+  assert.deepEqual(sent, [{ sessionId: 'a', terminalId: 't1', workspaceId: 'w2', prompt: 'status?', originWorkspaceId: 'w1', force: false }])
+  await view.post('peek.output', { terminalId: 't1', lines: ['status?', 'all green'], state: 'done', phase: 'idle' })
+  assert.match(String(view.find({ label: 'Newest output' })?.props?.code ?? JSON.stringify(view.tree())), /all green/)
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
 })
 
-test('lists open peeks with a Close button that asks the worker', async () => {
-  const closed: string[] = []
-  const peek = { terminalId: 't1', sessionId: 'a', agent: 'claude', title: 'Fix login', workspaceId: 'w1', owned: true, returnWorkspaceId: 'w1', openedAt: 0 }
-  const host = mockHost({
-    requests: {
-      'sessions.list': () => ({ sessions: rows, truncated: false }),
-      'peeks.list': () => ({ peeks: [peek] }),
-      'peek.close': ({ terminalId }) => {
-        closed.push(terminalId)
-        return { closed: true, note: 'Closed' }
+test('a session in the origin workspace shows no prompt box', async () => {
+  view = await mount(panelModule, { host: host() })
+  await view.press({ testId: 'c' })
+  assert.equal(view.find({ label: 'Prompt' }), null)
+  assert.ok(view.find({ text: 'Not promptable from here' }) || /Not promptable/.test(JSON.stringify(view.tree())))
+})
+
+test('a refused send shows the reason', async () => {
+  view = await mount(panelModule, {
+    host: host({
+      'peek.send': () => {
+        throw hostError('conflict', 'The agent is mid-turn.')
       }
-    }
+    })
   })
-  view = await mount(panelModule, { host })
-  await view.press({ role: 'button', text: 'Close' })
-  assert.deepEqual(closed, ['t1'])
-  await view.post('peeks.changed', { peeks: [] })
-  assert.equal(view.find({ role: 'button', text: 'Close' }), null)
-  assert.deepEqual(view.errors, [])
+  await view.press({ testId: 'a' })
+  await view.type({ label: 'Prompt' }, 'go')
+  await view.press({ role: 'button', text: 'Send' })
+  assert.match(JSON.stringify(view.tree()), /mid-turn/)
 })

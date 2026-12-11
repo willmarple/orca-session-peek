@@ -3,7 +3,7 @@
   "id": "session-peek",
   "name": "Session Peek",
   "version": "0.1.0",
-  "description": "Search your agent sessions, open one in the focused workspace, then close it and go back.",
+  "description": "Search your agent sessions and prompt a live one from the sidebar, reading its reply there.",
   "engines": {
     "orca": ">=1.4.259"
   },
@@ -34,11 +34,20 @@
     ]
   },
   "capabilities": [
-    { "kind": "history:read" },
-    { "kind": "agent:launch" },
-    { "kind": "workspace:read" },
-    { "kind": "workspace:write" },
-    { "kind": "terminal:send" },
-    { "kind": "storage:own" }
+    {
+      "kind": "history:read"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "terminal:send"
+    },
+    {
+      "kind": "terminal:read"
+    }
   ]
 }

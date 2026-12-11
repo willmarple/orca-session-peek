@@ -1,165 +1,150 @@
-import { afterEach, assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
+import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
 import { setCliRunner } from './cli'
 import * as main from './worker'
 
 const SESSIONS = {
   sessions: [
-    {
-      sessionId: 's1', agent: 'claude', title: 'Fix login', workspaceId: 'w1', hostId: 'local',
-      branch: 'main', createdAt: 1, updatedAt: 10, messageCount: 4, totalTokens: 100, running: false
-    },
-    {
-      sessionId: 's2', agent: 'codex', title: 'Docs pass', workspaceId: 'w2', hostId: 'local',
-      branch: null, createdAt: 1, updatedAt: 20, messageCount: 2, totalTokens: 50, running: true
-    }
+    { sessionId: 's1', agent: 'claude', title: 'Fix login', workspaceId: 'w1', hostId: 'local', branch: 'main', createdAt: 1, updatedAt: 10, messageCount: 4, totalTokens: 100, running: true },
+    { sessionId: 's2', agent: 'codex', title: 'Docs pass', workspaceId: 'w2', hostId: 'local', branch: null, createdAt: 1, updatedAt: 20, messageCount: 2, totalTokens: 50, running: true },
+    { sessionId: 's3', agent: 'claude', title: 'Old', workspaceId: 'w3', hostId: 'local', branch: null, createdAt: 1, updatedAt: 5, messageCount: 2, totalTokens: 50, running: false }
   ],
   truncated: false
 }
+const status = (terminalCount: number) => ({ state: 'active', unread: false, terminalCount, lastActivityAt: null })
 const WORKSPACES = {
   workspaces: [
-    { id: 'w1', kind: 'worktree', name: 'web', path: '/w1', branch: 'main', hostId: 'local' },
-    { id: 'w2', kind: 'worktree', name: 'docs', path: '/w2', branch: 'main', hostId: 'local' }
+    { id: 'w1', kind: 'worktree', name: 'web', path: '/w1', branch: 'main', hostId: 'local', status: status(2) },
+    { id: 'w2', kind: 'worktree', name: 'docs', path: '/w2', branch: 'main', hostId: 'local', status: status(1) },
+    { id: 'w3', kind: 'worktree', name: 'idle', path: '/w3', branch: 'main', hostId: 'local', status: status(0) }
   ],
   truncated: false
 }
-const CONTEXT = { workspaceId: 'w1', branch: 'main', displayName: 'web', terminals: [{ id: 't-home' }] }
+const agent = (terminalId: string, sessionId: string, state: string) => ({
+  terminalId, title: 't', agent: 'claude', state, stateStartedAt: 0, sessionId
+})
 
-function host(results: Record<string, unknown> = {}, storage: Record<string, unknown> = {}) {
+type AgentsByWs = Record<string, ReturnType<typeof agent>[]>
+
+function host(agents: AgentsByWs, extra: Record<string, unknown> = {}) {
   return mockHost({
     results: {
       'agent.listSessions': SESSIONS,
       'workspace.list': WORKSPACES,
-      'workspace.readContext': CONTEXT,
-      'terminal.focus': { focused: true },
-      'terminal.close': { closed: true },
-      'workspace.open': { opened: true },
-      'terminal.list': { terminals: [{ id: 't-new' }], truncated: false },
-      ...results
-    },
-    storage: storage as never
+      'workspace.readContext': { workspaceId: 'w1', branch: 'main', displayName: 'web', terminals: [] },
+      'agents.list': (params: { workspaceId?: string }) => ({ agents: agents[params.workspaceId ?? 'w1'] ?? [] }),
+      'terminal.sendText': { accepted: true },
+      'terminal.read': { lines: ['> hello', 'reply line'], truncated: false },
+      ...extra
+    }
   })
 }
 
+const LIVE: AgentsByWs = { w1: [agent('t1', 's1', 'done')], w2: [agent('t2', 's2', 'done')] }
+
+// A fake clock: each poll's sleep advances time, so watches end quickly and deterministically.
+let fakeNow = 0
+Object.assign(main.timing, {
+  intervalMs: 1000,
+  maxMs: 10_000,
+  graceMs: 2_000,
+  now: () => fakeNow,
+  sleep: async (ms: number) => {
+    fakeNow += ms
+    await new Promise((r) => setTimeout(r, 0))
+  }
+})
 afterEach(() => setCliRunner())
 
-test('sessions.list joins workspace names', async () => {
-  const worker = await mountWorker(main, { host: host() })
-  const answer = await worker.request('sessions.list')
-  assert.equal(answer.sessions.length, 2)
-  assert.equal(answer.sessions[0].workspaceName, 'web')
-  assert.equal(answer.sessions[1].running, true)
+test('maps each session to its live terminal across workspaces', async () => {
+  const h = host(LIVE)
+  const worker = await mountWorker(main, { host: h })
+  const { sessions } = await worker.request('sessions.list')
+  const byId = Object.fromEntries(sessions.map((s) => [s.sessionId, s]))
+  assert.equal(byId.s1.terminalId, 't1')
+  assert.equal(byId.s2.terminalId, 't2')
+  assert.equal(byId.s2.terminalWorkspaceId, 'w2')
+  assert.equal(byId.s2.workspaceName, 'docs')
+  assert.equal(byId.s3.terminalId, null) // not running: not promptable
+  // Workspaces with no terminals are not asked.
+  assert.deepEqual(h.callsOf('agents.list').map((p) => (p as { workspaceId: string }).workspaceId).sort(), ['w1', 'w2'])
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })
 
-test('peek.open resumes in the focused workspace, focuses it and records an owned peek', async () => {
-  const h = host({ 'agent.resume': { terminalId: 't-new', started: true } })
+test('one workspace failing agents.list does not hide the others', async () => {
+  const h = host({}, {
+    'agents.list': (params: { workspaceId?: string }) => {
+      if (params.workspaceId === 'w1') throw new Error('boom')
+      return { agents: [agent('t2', 's2', 'done')] }
+    }
+  })
   const worker = await mountWorker(main, { host: h })
-  const answer = await worker.request('peek.open', { sessionId: 's1', agent: 'claude', title: 'Fix login' })
-  assert.deepEqual(h.callsOf('agent.resume'), [
-    { workspaceId: 'w1', agent: 'claude', sessionId: 's1' }
-  ])
-  assert.deepEqual(h.callsOf('terminal.focus'), [{ terminalId: 't-new' }])
-  assert.equal(answer.peek.owned, true)
-  assert.equal(answer.note, 'Opened')
-  assert.equal(worker.posts.at(-1)?.event, 'peeks.changed')
-  assert.deepEqual(worker.refusals, [])
+  const { sessions } = await worker.request('sessions.list')
+  assert.equal(sessions.find((s) => s.sessionId === 's2')?.terminalId, 't2')
+  assert.equal(sessions.find((s) => s.sessionId === 's1')?.terminalId, null)
   await worker.deactivate()
 })
 
-test('peek.open with started=false focuses the existing terminal and never opens another', async () => {
-  const h = host({ 'agent.resume': { terminalId: 't-existing', started: false } })
-  const worker = await mountWorker(main, { host: h })
-  const answer = await worker.request('peek.open', { sessionId: 's2', agent: 'codex', title: 'Docs pass' })
-  assert.equal(h.callsOf('agent.resume').length, 1)
-  assert.equal(h.callsOf('terminal.create').length, 0)
-  assert.deepEqual(h.callsOf('terminal.focus'), [{ terminalId: 't-existing' }])
-  assert.equal(answer.peek.owned, false)
-  assert.match(answer.note, /Already running/)
-  await worker.deactivate()
-})
+const SEND = { sessionId: 's2', terminalId: 't2', workspaceId: 'w2', prompt: 'hello', originWorkspaceId: 'w1' }
 
-test('peek.open refuses an agent Orca cannot resume', async () => {
-  const h = host()
+test('peek.send types the prompt with Enter, then reports the reply until idle', async () => {
+  let reads = 0
+  const h = host({}, {
+    'agents.list': () => ({ agents: [agent('t2', 's2', reads++ < 2 ? (reads === 1 ? 'done' : 'working') : 'done')] })
+  })
   const worker = await mountWorker(main, { host: h })
-  await assert.rejects(worker.request('peek.open', { sessionId: 'x', agent: 'mystery', title: '' }))
+  assert.deepEqual(await worker.request('peek.send', SEND), { sent: true })
+  assert.deepEqual(h.callsOf('terminal.sendText'), [{ terminalId: 't2', text: 'hello', enter: true }])
+  // Let the background watch run to completion.
+  for (let i = 0; i < 20 && !worker.posts.some((p) => (p.payload as { phase: string }).phase !== 'running'); i++) {
+    await new Promise((r) => setTimeout(r, 0))
+  }
+  const phases = worker.posts.map((p) => (p.payload as { phase: string }).phase)
+  assert.deepEqual(phases, ['running', 'idle'])
+  assert.deepEqual((worker.posts.at(-1)?.payload as { lines: string[] }).lines, ['> hello', 'reply line'])
   assert.equal(h.callsOf('agent.resume').length, 0)
   await worker.deactivate()
 })
 
-test('peek.open needs a focused workspace', async () => {
-  const h = host({ 'workspace.readContext': null })
+test('peek.send refuses a working agent unless forced', async () => {
+  const h = host({ w2: [agent('t2', 's2', 'working')] })
   const worker = await mountWorker(main, { host: h })
-  await assert.rejects(worker.request('peek.open', { sessionId: 's1', agent: 'claude', title: '' }), /Focus a workspace/)
+  await assert.rejects(worker.request('peek.send', SEND), (e: unknown) => (e as { code?: string }).code === 'conflict')
+  assert.equal(h.callsOf('terminal.sendText').length, 0)
+  assert.deepEqual(await worker.request('peek.send', { ...SEND, force: true }), { sent: true })
+  assert.equal(h.callsOf('terminal.sendText').length, 1)
   await worker.deactivate()
 })
 
-const OWNED = {
-  terminalId: 't-new', sessionId: 's1', agent: 'claude', title: 'Fix login', workspaceId: 'w1',
-  owned: true, returnWorkspaceId: 'w1', openedAt: 1
-}
-
-test('peek.close closes an owned peek and drops it', async () => {
-  const h = host({}, { peeks: [OWNED] })
+test('peek.send never types into the origin workspace', async () => {
+  const h = host({ w2: [agent('t2', 's2', 'done')] })
   const worker = await mountWorker(main, { host: h })
-  const answer = await worker.request('peek.close', { terminalId: 't-new' })
-  assert.deepEqual(answer, { closed: true, note: 'Closed' })
-  assert.deepEqual(h.callsOf('terminal.close'), [{ terminalId: 't-new' }])
-  assert.equal(h.callsOf('workspace.open').length, 0) // already in w1
-  assert.deepEqual(h.data().storage.peeks, [])
-  assert.deepEqual(worker.refusals, [])
-  await worker.deactivate()
-})
-
-test('peek.close refocuses the peek workspace first, then returns to the original one', async () => {
-  const peek = { ...OWNED, workspaceId: 'w2', returnWorkspaceId: 'w1' }
-  const h = host({ 'workspace.readContext': { ...CONTEXT, workspaceId: 'w1' } }, { peeks: [peek] })
-  const worker = await mountWorker(main, { host: h })
-  await worker.request('peek.close', { terminalId: 't-new' })
-  // Opens w2 so terminal.close is allowed; the mock still reports w1 afterwards, so no second open.
-  assert.deepEqual(h.callsOf('workspace.open'), [{ workspaceId: 'w2' }])
-  assert.equal(h.callsOf('terminal.close').length, 1)
-  await worker.deactivate()
-})
-
-test('peek.close never closes a session that was already running', async () => {
-  const peek = { ...OWNED, owned: false, workspaceId: 'w2', returnWorkspaceId: 'w2' }
-  const h = host({ 'workspace.readContext': { ...CONTEXT, workspaceId: 'w2' } }, { peeks: [peek] })
-  const worker = await mountWorker(main, { host: h })
-  const answer = await worker.request('peek.close', { terminalId: 't-new' })
-  assert.equal(answer.closed, false)
-  assert.equal(h.callsOf('terminal.close').length, 0)
-  assert.deepEqual(h.data().storage.peeks, [])
-  await worker.deactivate()
-})
-
-test('peek.close treats a terminal the user already closed as closed', async () => {
-  const h = host(
-    {
-      'terminal.close': () => {
-        throw hostError('action_failed', 'no such terminal')
-      },
-      'terminal.list': { terminals: [], truncated: false }
-    },
-    { peeks: [OWNED] }
+  await assert.rejects(
+    worker.request('peek.send', { ...SEND, originWorkspaceId: 'w2', force: true }),
+    (e: unknown) => (e as { code?: string }).code === 'not_permitted'
   )
-  const worker = await mountWorker(main, { host: h })
-  const answer = await worker.request('peek.close', { terminalId: 't-new' })
-  assert.deepEqual(answer, { closed: false, note: 'Already closed' })
-  assert.deepEqual(h.data().storage.peeks, [])
+  assert.equal(h.callsOf('terminal.sendText').length, 0)
   await worker.deactivate()
 })
 
-test('peeks.list drops peeks whose terminal is gone', async () => {
-  const gone = { ...OWNED, terminalId: 't-gone' }
-  const h = host({}, { peeks: [OWNED, gone] })
+test('peek.send refuses a terminal that now runs another session', async () => {
+  const h = host({ w2: [agent('t2', 'someone-else', 'done')] })
   const worker = await mountWorker(main, { host: h })
-  const answer = await worker.request('peeks.list')
-  assert.deepEqual(answer.peeks.map((p) => p.terminalId), ['t-new'])
+  await assert.rejects(worker.request('peek.send', SEND))
+  assert.equal(h.callsOf('terminal.sendText').length, 0)
   await worker.deactivate()
 })
 
-test('sessions.fulltext maps orca search hits onto history rows', async () => {
+test('peek.read returns the newest output without sending', async () => {
+  const h = host(LIVE)
+  const worker = await mountWorker(main, { host: h })
+  const answer = await worker.request('peek.read', { terminalId: 't2', workspaceId: 'w2' })
+  assert.deepEqual(answer, { lines: ['> hello', 'reply line'], state: 'done' })
+  assert.equal(h.callsOf('terminal.sendText').length, 0)
+  await worker.deactivate()
+})
+
+test('sessions.fulltext maps orca search hits onto live rows', async () => {
   let args: readonly string[] = []
   setCliRunner(async (a) => {
     args = a
@@ -174,14 +159,13 @@ test('sessions.fulltext maps orca search hits onto history rows', async () => {
       }
     })
   })
-  const worker = await mountWorker(main, { host: host() })
+  const worker = await mountWorker(main, { host: host(LIVE) })
   const answer = await worker.request('sessions.fulltext', { query: 'peek' })
   assert.deepEqual(args.slice(0, 3), ['search', '--query', 'peek'])
-  assert.equal(answer.ok, true)
   assert.deepEqual(answer.sessions.map((s) => s.sessionId), ['s2', 'zz'])
-  assert.equal(answer.sessions[0].workspaceName, 'docs')
-  assert.equal(answer.sessions[0].running, true)
+  assert.equal(answer.sessions[0].terminalId, 't2')
   assert.equal(answer.sessions[0].snippet, 'the [[peek]]')
+  assert.equal(answer.sessions[1].terminalId, null)
   assert.equal(answer.sessions[1].workspaceName, 'proj')
   await worker.deactivate()
 })
@@ -190,9 +174,8 @@ test('sessions.fulltext reports a failed search instead of throwing', async () =
   setCliRunner(async () => {
     throw new Error('orca not found')
   })
-  const worker = await mountWorker(main, { host: host() })
-  const answer = await worker.request('sessions.fulltext', { query: 'x' })
-  assert.deepEqual(answer, { ok: false, sessions: [], error: 'orca not found' })
+  const worker = await mountWorker(main, { host: host(LIVE) })
+  assert.deepEqual(await worker.request('sessions.fulltext', { query: 'xyz' }), { ok: false, sessions: [], error: 'orca not found' })
   await worker.deactivate()
 })
 
@@ -202,7 +185,7 @@ test('the show command opens the panel through the CLI', async () => {
     args = a
     return JSON.stringify({ ok: true })
   })
-  const worker = await mountWorker(main, { host: host() })
+  const worker = await mountWorker(main, { host: host(LIVE) })
   assert.match(String(await worker.command('session-peek.show')), /open/)
   assert.deepEqual(args, ['plugin', 'open', 'local.session-peek', '--panel', 'peek', '--json'])
   await worker.deactivate()
