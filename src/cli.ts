@@ -19,14 +19,34 @@ function orcaBinary(): string {
   return 'orca' // fall back to PATH
 }
 
+const TIMEOUT_MS = 15_000
+
+// execFile passes args straight to the process: no shell, so nothing in them is interpreted.
 const defaultRunner: CliRunner = (args) =>
   new Promise((resolve, reject) => {
-    execFile(orcaBinary(), args, { timeout: 15_000, maxBuffer: 8 * 1024 * 1024 }, (error, stdout, stderr) => {
+    execFile(orcaBinary(), args, { timeout: TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 }, (error, stdout, stderr) => {
+      // Stdout from a killed or overflowing run is truncated: never hand it on.
+      if (error?.killed) return reject(new Error(`orca ${args[0]} timed out after ${TIMEOUT_MS / 1000}s`))
+      if (error?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return reject(new Error(`orca ${args[0]} printed too much output`))
       // `--json` commands print an error envelope on stdout with a non-zero exit; let the caller read it.
-      if (error && !stdout) reject(new Error(stderr.trim() || error.message))
-      else resolve(stdout)
+      if (error && !stdout) return reject(new Error(stderr.trim() || error.message))
+      resolve(stdout)
     })
   })
+
+type Envelope<T> = { ok: boolean; result?: T; error?: { message?: string } }
+
+/** Parses a `--json` envelope; throws a readable error for non-JSON output or `ok: false`. */
+export function parseEnvelope<T>(out: string, what: string): T | undefined {
+  let parsed: Envelope<T>
+  try {
+    parsed = JSON.parse(out) as Envelope<T>
+  } catch {
+    throw new Error(`orca ${what} returned non-JSON output: ${out.slice(0, 200)}`)
+  }
+  if (!parsed.ok) throw new Error(parsed.error?.message ?? `orca ${what} failed`)
+  return parsed.result
+}
 
 let runner: CliRunner = defaultRunner
 
@@ -51,33 +71,26 @@ export type SearchHit = {
 
 /** `orca search <query> --json`; throws with Orca's message when the search fails. */
 export async function fullTextSearch(query: string, limit = 50): Promise<SearchHit[]> {
-  const out = await runCli(['search', '--query', query, '--limit', String(limit), '--json'])
-  const parsed = JSON.parse(out) as {
-    ok: boolean
-    result?: { hits?: SearchHit[] }
-    error?: { message?: string }
-  }
-  if (!parsed.ok) throw new Error(parsed.error?.message ?? 'orca search failed')
-  return parsed.result?.hits ?? []
+  // `--query=` keeps a query that starts with "-" from being read as a flag.
+  const out = await runCli(['search', `--query=${query}`, '--limit', String(limit), '--json'])
+  return parseEnvelope<{ hits?: SearchHit[] }>(out, 'search')?.hits ?? []
 }
 
 /** `orca plugin open <key> --panel <id>`: shows the panel in the right sidebar. */
 export async function showPanel(): Promise<void> {
   const out = await runCli(['plugin', 'open', PLUGIN_KEY, '--panel', PANEL_ID, '--json'])
-  const parsed = JSON.parse(out) as { ok: boolean; error?: { message?: string } }
-  if (!parsed.ok) throw new Error(parsed.error?.message ?? 'orca plugin open failed')
+  parseEnvelope(out, 'plugin open')
 }
 
 /**
- * Terminal id -> the tab title the person set ("DESK", "API A"). The plugin host API reports only
+ * Terminal id -> the tab title the person set ("DESK", "API"). The plugin host API reports only
  * pane titles; `orca terminal list --include-visual-layouts` carries the tab names, keyed by the
- * same terminal handles. Empty when the CLI fails.
+ * same terminal handles. Every pane of a split tab gets the tab's name. Throws when the CLI fails.
  */
 export async function tabTitles(): Promise<Map<string, string>> {
   const titles = new Map<string, string>()
   const out = await runCli(['terminal', 'list', '--json', '--include-visual-layouts'])
-  const parsed = JSON.parse(out) as { ok: boolean; result?: { visualLayouts?: unknown } }
-  if (!parsed.ok) throw new Error('orca terminal list failed')
+  const result = parseEnvelope<{ visualLayouts?: unknown }>(out, 'terminal list')
   const handles = (node: unknown, into: string[]): string[] => {
     if (Array.isArray(node)) node.forEach((n) => handles(n, into))
     else if (node && typeof node === 'object') {
@@ -98,6 +111,6 @@ export async function tabTitles(): Promise<Map<string, string>> {
     }
     for (const value of Object.values(obj)) walk(value)
   }
-  walk(parsed.result?.visualLayouts)
+  walk(result?.visualLayouts)
   return titles
 }

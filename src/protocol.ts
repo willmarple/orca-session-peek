@@ -32,12 +32,10 @@ declare module 'orca' {
       input: { query: string }
       output: { ok: boolean; sessions: SessionRow[]; error?: string }
     }
-    /** The workspace focused now: sessions there are never prompted (it may be the caller's own). */
-    'origin.read': { output: { workspaceId: string | null } }
     /**
      * Types `prompt` into the session's live terminal and presses Enter, then watches the reply
-     * (posted as `peek.output`). Refused with `conflict` while the agent is working unless
-     * `force`, and with `not_permitted` for a terminal in the origin workspace.
+     * (posted as `peek.output`). Refused with `conflict` while the agent is working or waiting
+     * on a prompt unless `force`, and with `action_failed` if the terminal runs another session.
      */
     'peek.send': {
       input: {
@@ -45,12 +43,11 @@ declare module 'orca' {
         terminalId: string
         workspaceId: string
         prompt: string
-        originWorkspaceId: string | null
         force?: boolean
       }
       output: { sent: boolean }
     }
-    /** Reads the newest output of a live session once, without sending anything. */
+    /** Reads the newest output of a live agent terminal once, without sending anything. */
     'peek.read': {
       input: { terminalId: string; workspaceId: string }
       output: { lines: string[]; state: AgentState | null }

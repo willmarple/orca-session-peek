@@ -1,52 +1,85 @@
 # Session Peek
 
-An Orca plugin for a quick look at another agent session without leaving the one you are in.
+An [Orca](https://github.com/stablyai/orca) plugin for prompting another agent session without leaving the one you are in. Search all your agent sessions from a sidebar panel, pick one that is running in an Orca terminal, type a prompt, and read its reply in the panel.
 
-- **Search** every session in Orca's Agent Session History (Claude, Codex and the rest), grouped by workspace, live sessions first. Each row reads like Orca's sidebar: the tab name in bold ("DESK", "API A"), then the workspace name and agent, then the session title. The box matches tab name, workspace name, title, agent and branch; a query that appears as a phrase ("api b") keeps only rows holding that phrase.
-- **Full text** (switch in the panel): searches session contents with `orca search` as you type (3+ characters).
-- **Prompt a live session.** Pick a session that runs in an Orca terminal: the panel shows its newest output and a prompt box. Send types the prompt into that terminal and presses Enter. Nothing is resumed and no tab opens; sessions that are not running cannot be picked.
-- **Read the reply** in the panel. It re-reads the terminal every 1.5 s until the agent stops working (done, or waiting on a person), for at most 10 minutes. Send a follow-up from the same box.
-- **Guards.** A send is refused while the agent is mid-turn unless you tick "Send anyway". Sessions in the workspace you opened the panel from are never prompted, in case one is your own.
+## What it does
 
-## Shortcut
+- **Search.** Lists every session in Orca's Agent Session History (Claude Code, Codex and the other agents Orca tracks), grouped by workspace with live sessions first. Each row reads the way Orca's sidebar does:
 
-`Cmd+Shift+P` (`Ctrl+Shift+P` on Linux and Windows), or the palette command **Session Peek: Search Sessions**. Both show the panel in the right sidebar. The panel's own icon in the right sidebar works too.
+  ```
+  DESK                          ← the terminal tab's name, cut at " - "
+  My Project · claude           ← workspace name and agent (plus the branch, for worktrees)
+  Refactor auth middleware      ← the session's title
+  ```
 
-## Access it asks for
+  The search box matches tab name, workspace name, title, agent and branch. If some row holds the whole query as a phrase ("api b" in "API B"), only those rows are shown; otherwise every word must match.
+- **Full text.** A switch searches the contents of sessions with `orca search`, as you type (3 or more characters).
+- **Send.** Pick a live session: the panel shows its newest output and a prompt box. **Send** types the prompt into that session's existing terminal and presses Enter. Nothing is started, resumed or closed, and no tab opens. Sessions not running in an Orca terminal are marked "not running" and cannot be picked.
+- **Read the reply.** After a send, the panel re-reads the terminal every 1.5 seconds until the agent stops working (finished, or waiting for a person), for at most 10 minutes. Send a follow-up from the same box.
+- **"Send anyway".** While the agent is mid-turn, or showing a question or permission prompt (where your text would be the answer), Send is disabled until you tick **Send anyway**. The worker checks again just before sending, and refuses if the terminal now runs a different session or no agent.
 
-All of these are approved together when the plugin is enabled.
+## Requirements
 
-| Capability | Used for |
-|---|---|
-| `history:read` | List past sessions (`agent.listSessions`) |
-| `workspace:read` | Workspaces and their names, the focused workspace |
-| `agent:read` | Which terminal runs which session, and its state (`agents.list`) |
-| `terminal:send` | Type the prompt and press Enter (`terminal.sendText`) |
-| `terminal:read` | Read the reply (`terminal.read`) |
-
-It is a `trusted-worker` plugin: the worker is a Node process with your user's access. It runs the Orca CLI (`/Applications/Orca.app/Contents/Resources/bin/orca`, or `$ORCA_CLI`) for full-text search, to read tab names (`orca terminal list --include-visual-layouts`; the plugin API reports only pane titles) and to show the panel. It never starts, resumes or closes a session.
+- Orca desktop 1.4.259 or newer (`engines.orca` in the manifest). Built and tested on Orca 1.4.304, plugin host API 1.10. On host API 1.9, live sessions are found only in the focused workspace.
+- The `orca` CLI. The worker looks for `$ORCA_CLI`, then `/Applications/Orca.app/Contents/Resources/bin/orca`, then `~/Applications/Orca.app/...`, then `orca` on `PATH`. Without it, full-text search, tab names and the shortcut do not work; the rest does.
+- macOS is what it was built on. Other platforms need `ORCA_CLI` or `orca` on `PATH`.
 
 ## Install
 
 ```sh
-orca plugin dev load <path-to>/orca-session-peek --json
+git clone https://github.com/willmarple/orca-session-peek.git
+cd orca-session-peek
+orca plugin dev load "$PWD" --json
 ```
 
-The first run stops with `approval_required` and prints the fingerprint. Check the access list, then run it again with `--approve <fingerprint>`.
+The first load stops with `approval_required` and prints what the plugin would be granted plus a command ending in `--approve <fingerprint>`. Read the access list, then run that command. Orca asks again only when the plugin's capabilities, commands or shortcuts change.
 
-## Develop
+## Access it asks for
 
-```sh
-npx -p typescript tsc -p .
-orca plugin test . --json
-orca plugin check . --json
-orca plugin dev watch . --check
-```
+It is a `trusted-worker` plugin: the worker runs as a Node.js process with your user's access to the machine.
+
+| Capability | Why |
+|---|---|
+| `history:read` | List past sessions (`agent.listSessions`) |
+| `workspace:read` | Workspace names and kinds (`workspace.list`) |
+| `agent:read` | Which terminal runs which session, and whether it is working (`agents.list`) |
+| `terminal:send` | Type the prompt and press Enter (`terminal.sendText`) |
+| `terminal:read` | Read the reply (`terminal.read`) |
+
+The worker also runs the `orca` CLI: `orca search` for full text, `orca terminal list --include-visual-layouts` for tab names (the plugin API reports only pane titles), and `orca plugin open` for the shortcut.
+
+## Usage
+
+1. Press **Cmd+Shift+P** (Ctrl+Shift+P on Linux and Windows), or run **Session Peek: Search Sessions** from the palette. The panel opens in the right sidebar.
+2. Type to filter, or turn on **Search full text**.
+3. Pick a live session. Its newest output appears.
+4. Type a prompt and press **Send**. If the agent is busy or showing a prompt, tick **Send anyway** first. Watch the reply arrive; send a follow-up when it finishes.
+5. **Back** returns to the list.
 
 ## Known limits
 
-- **Sidebar panel, not a floating overlay.** Orca plugins cannot draw a floating window.
-- **No self-send guard.** Orca's API does not say which terminal is focused, so the panel can't tell your own session from its neighbours. Any live session can be prompted, including the one you're in; only a mid-turn agent needs "Send anyway".
-- **Output is the terminal's text.** The reply is the newest 80 lines after the prompt's echo, with the agent's interface drawn as text.
-- **The shortcut runs a CLI command.** The plugin API cannot open a panel, so the command runs `orca plugin open local.session-peek --panel peek`. Under another install key the shortcut fails; open the panel from the sidebar instead.
-- **Other machines.** History and full-text search cover this machine only.
+- **Sidebar panel, not a floating window.** Orca plugins cannot draw overlays.
+- **Output is terminal text.** The reply is the newest 80 lines from the last line that echoes the prompt's first 40 characters, including the agent's interface drawn as text. If the echo is not found (a wrapped or slash-command prompt), you see the newest 80 lines.
+- **Multi-line prompts** are typed as-is; how an agent treats the newlines is up to its interface.
+- **The watch keeps polling with the panel closed**, until the reply settles or the 10-minute limit.
+- **No guard against prompting your own session.** Orca does not tell a plugin which terminal is focused. Picking the session you are typing in sends to it.
+- **The shortcut runs a CLI command.** The plugin API cannot open a panel, so the command runs `orca plugin open local.session-peek --panel peek`. Installed under another key (for example from the plugin catalog), the shortcut fails; open the panel from the sidebar.
+- **This machine only.** History and full-text search cover the local Orca host.
+
+## Development
+
+```sh
+orca plugin types .                 # writes .orca/types for TypeScript
+npx -p typescript tsc -p .          # type-check
+orca plugin test . --json           # unit tests against a mock host
+orca plugin validate . --json       # manifest and host-call check
+orca plugin check . --json          # renders the panel per src/panel.check.ts scenario
+orca plugin dev reload . --json     # reload a loaded folder after a manifest change
+orca plugin logs local.session-peek --json
+```
+
+There is no build step: Orca transpiles the `.ts` and `.tsx` files when it loads them. Agents working on this repo: read [AGENTS.md](AGENTS.md).
+
+## License
+
+MIT. See [LICENSE](LICENSE).

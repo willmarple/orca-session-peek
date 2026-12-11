@@ -53,15 +53,17 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
+  /** agents.list takes a workspaceId from host API 1.10; before that only the focused one answers. */
+  const perWorkspace = orca.api.major > 1 || orca.api.minor >= 10
+
   async function agentsIn(workspaceId: string) {
-    return (await call('agents.list', { workspaceId })).agents
+    return (await call('agents.list', perWorkspace ? { workspaceId } : {})).agents
   }
 
   /** sessionId -> the live terminal running it, across every workspace with terminals. */
   async function liveAgents(list: { id: string; busy: boolean }[]): Promise<Map<string, LiveAgent>> {
     const live = new Map<string, LiveAgent>()
-    // agents.list takes a workspaceId from host API 1.10; before that only the focused one answers.
-    const targets = orca.api.minor >= 10 ? list.filter((ws) => ws.busy).map((ws) => ws.id) : [null]
+    const targets = perWorkspace ? list.filter((ws) => ws.busy).map((ws) => ws.id) : [null]
     await Promise.all(
       targets.map(async (workspaceId) => {
         try {
@@ -162,7 +164,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         workspaceKind: base?.workspaceKind ?? null,
         tabName: base?.tabName ?? null,
         branch: base?.branch ?? hit.branch ?? null,
-        updatedAt: base?.updatedAt ?? (hit.updatedAt ? Date.parse(hit.updatedAt) : 0),
+        updatedAt: base?.updatedAt ?? (Date.parse(hit.updatedAt ?? '') || 0),
         terminalId: base?.terminalId ?? null,
         terminalWorkspaceId: base?.terminalWorkspaceId ?? null,
         state: base?.state ?? null,
@@ -172,22 +174,19 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { ok: true, sessions }
   })
 
-  orca.panels.handle('origin.read', async () => {
-    const context = await call('workspace.readContext', {})
-    return { workspaceId: context?.workspaceId ?? null }
-  })
-
   orca.panels.handle('peek.read', async ({ terminalId, workspaceId }) => {
+    // Only agent terminals: the panel is not a general terminal reader.
     const live = await stateOf(workspaceId, terminalId)
-    return { lines: replyLines(await readTerminal(terminalId), ''), state: live?.state ?? null }
+    if (!live) throw fail('action_failed', 'That terminal no longer runs an agent.')
+    return { lines: replyLines(await readTerminal(terminalId), ''), state: live.state }
   })
 
   orca.panels.handle('peek.send', async (input) => {
-    const { sessionId, terminalId, workspaceId, prompt, originWorkspaceId } = input
+    const { sessionId, terminalId, workspaceId, prompt } = input
     if (!prompt.trim()) throw fail('invalid_params', 'Type a prompt first.')
     // Re-check against Orca now, not what the panel last saw.
     const live = await stateOf(workspaceId, terminalId)
-    const refusal = sendRefusal({ live, sessionId, workspaceId }, originWorkspaceId, input.force === true)
+    const refusal = sendRefusal({ live, sessionId, workspaceId }, input.force === true)
     if (refusal) throw fail(refusal.code, refusal.message)
 
     const { accepted } = await call('terminal.sendText', { terminalId, text: prompt, enter: true })
@@ -208,7 +207,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
       .catch((error: unknown) => {
         orca.log(`watch ${terminalId} failed: ${String(error)}`)
-        orca.panels.post('peek.output', { terminalId, lines: [], state: null, phase: 'gone' })
+        orca.panels.post('peek.output', { terminalId, lines: [], state: null, phase: 'error' })
       })
       .finally(() => {
         if (watches.get(terminalId) === seq) watches.delete(terminalId)

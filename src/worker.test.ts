@@ -122,7 +122,7 @@ test('one workspace failing agents.list does not hide the others', async () => {
   await worker.deactivate()
 })
 
-const SEND = { sessionId: 's2', terminalId: 't2', workspaceId: 'w2', prompt: 'hello', originWorkspaceId: 'w1' }
+const SEND = { sessionId: 's2', terminalId: 't2', workspaceId: 'w2', prompt: 'hello' }
 
 test('peek.send types the prompt with Enter, then reports the reply until idle', async () => {
   let reads = 0
@@ -153,11 +153,49 @@ test('peek.send refuses a working agent unless forced', async () => {
   await worker.deactivate()
 })
 
-test('peek.send types into the origin workspace too', async () => {
-  const h = host({ w2: [agent('t2', 's2', 'done')] })
+test('peek.send refuses an agent showing a permission prompt unless forced', async () => {
+  const h = host({ w2: [agent('t2', 's2', 'blocked')] })
   const worker = await mountWorker(main, { host: h })
-  await worker.request('peek.send', { ...SEND, originWorkspaceId: 'w2' })
-  assert.equal(h.callsOf('terminal.sendText').length, 1)
+  await assert.rejects(worker.request('peek.send', SEND), (e: unknown) => (e as { code?: string }).code === 'conflict')
+  assert.equal(h.callsOf('terminal.sendText').length, 0)
+  await worker.deactivate()
+})
+
+test('a watch survives one failed read and reports error after repeated failures', async () => {
+  let reads = 0
+  const h = host({}, {
+    'agents.list': () => {
+      reads++
+      // Read 1 is the send-time check; then fail once, recover, then fail for good.
+      if (reads === 2 || reads >= 4) throw new Error('host busy')
+      return { agents: [agent('t2', 's2', 'working')] }
+    }
+  })
+  const worker = await mountWorker(main, { host: h })
+  await worker.request('peek.send', { ...SEND, force: true })
+  for (let i = 0; i < 40 && !worker.posts.some((p) => (p.payload as { phase: string }).phase !== 'running'); i++) {
+    await new Promise((r) => setTimeout(r, 0))
+  }
+  assert.deepEqual(worker.posts.map((p) => (p.payload as { phase: string }).phase), ['running', 'error'])
+  await worker.deactivate()
+})
+
+test('deactivate stops a live watch without posting', async () => {
+  const h = host({ w2: [agent('t2', 's2', 'working')] })
+  const worker = await mountWorker(main, { host: h })
+  await worker.request('peek.send', { ...SEND, force: true })
+  await worker.deactivate()
+  const before = worker.posts.length
+  for (let i = 0; i < 10; i++) await new Promise((r) => setTimeout(r, 0))
+  assert.equal(worker.posts.length, before)
+  assert.ok(before <= 1)
+})
+
+test('peek.read refuses a terminal that runs no agent', async () => {
+  const h = host(LIVE)
+  const worker = await mountWorker(main, { host: h })
+  await assert.rejects(worker.request('peek.read', { terminalId: 'plain-shell', workspaceId: 'w2' }))
+  assert.equal(h.callsOf('terminal.read').length, 0)
   await worker.deactivate()
 })
 
@@ -196,7 +234,7 @@ test('sessions.fulltext maps orca search hits onto live rows', async () => {
   })
   const worker = await mountWorker(main, { host: host(LIVE) })
   const answer = await worker.request('sessions.fulltext', { query: 'peek' })
-  assert.deepEqual(args.slice(0, 3), ['search', '--query', 'peek'])
+  assert.deepEqual(args.slice(0, 2), ['search', '--query=peek'])
   assert.deepEqual(answer.sessions.map((s) => s.sessionId), ['s2', 'zz'])
   assert.equal(answer.sessions[0].terminalId, 't2')
   assert.equal(answer.sessions[0].tabName, 'API B')

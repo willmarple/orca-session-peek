@@ -6,8 +6,11 @@ export type AgentState = 'working' | 'blocked' | 'waiting' | 'done'
 export type WatchUpdate = {
   lines: string[]
   state: AgentState | 'gone' | null
-  /** running: still reading; idle: the agent finished or needs a person; timeout; gone: terminal left. */
-  phase: 'running' | 'idle' | 'timeout' | 'gone'
+  /**
+   * running: still reading; idle: the agent finished or needs a person; timeout: hit the ceiling;
+   * gone: the terminal no longer runs the agent; error: reads kept failing; cancelled: superseded.
+   */
+  phase: 'running' | 'idle' | 'timeout' | 'gone' | 'error' | 'cancelled'
 }
 
 export type WatchDeps = {
@@ -23,6 +26,8 @@ export type WatchDeps = {
   maxMs?: number
   /** How long to wait for the agent to report `working` before an idle state counts as done. */
   graceMs?: number
+  /** Consecutive failed reads tolerated before giving up with `error`. */
+  maxErrors?: number
 }
 
 export const SHOWN_LINES = 80
@@ -48,19 +53,36 @@ export async function watchReply(deps: WatchDeps): Promise<WatchUpdate> {
   const interval = deps.intervalMs ?? 1500
   const maxMs = deps.maxMs ?? 10 * 60_000
   const graceMs = deps.graceMs ?? 8_000
+  const maxErrors = deps.maxErrors ?? 3
   const started = deps.now()
+  const cancelled: WatchUpdate = { lines: [], state: null, phase: 'cancelled' }
   let sawWorking = false
+  let errors = 0
 
   for (;;) {
     await deps.sleep(interval)
-    if (deps.cancelled?.()) return { lines: [], state: null, phase: 'idle' }
-    const state = await deps.readState()
+    if (deps.cancelled?.()) return cancelled
+    let state: AgentState | 'gone' | null
+    let lines: string[] = []
+    try {
+      state = await deps.readState()
+      if (state !== 'gone') lines = await deps.readLines()
+      errors = 0
+    } catch {
+      // A transient host failure is not a finished reply: retry a few times first.
+      if (++errors < maxErrors) continue
+      if (deps.cancelled?.()) return cancelled
+      const update: WatchUpdate = { lines: [], state: null, phase: 'error' }
+      deps.report(update)
+      return update
+    }
+    // A newer prompt may have taken over while this read was in flight.
+    if (deps.cancelled?.()) return cancelled
     if (state === 'gone') {
       const update: WatchUpdate = { lines: [], state, phase: 'gone' }
       deps.report(update)
       return update
     }
-    const lines = await deps.readLines()
     if (state === 'working') sawWorking = true
     const elapsed = deps.now() - started
     const settled = state !== 'working' && (sawWorking || elapsed >= graceMs)

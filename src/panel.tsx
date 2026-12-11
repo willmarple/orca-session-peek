@@ -26,10 +26,13 @@ import {
 } from 'orca'
 import { filterSessions } from './filter'
 import { groupSessions, rowLabels } from './labels'
+import { needsForce } from './rules'
 import type { SessionRow } from './protocol'
 import type { WatchUpdate } from './watch'
 
-const SHOWN = 100
+/** Most session rows drawn at once. */
+const SHOWN_ROWS = 100
+const SEARCH_DEBOUNCE_MS = 300
 
 const sessions = atom<SessionRow[] | null>(null)
 const truncated = atom(false)
@@ -38,14 +41,18 @@ const fullTextOn = atom('fullText', false, { persist: 'plugin' })
 const fullTextHits = atom<SessionRow[] | null>(null)
 const searching = atom(false)
 let searchSeq = 0
+let searchTimer: ReturnType<typeof setTimeout> | undefined
+let refreshSeq = 0
+let pickSeq = 0
 const message = atom<{ tone: 'neutral' | 'danger' | 'warning'; text: string } | null>(null)
-const origin = atom<string | null>(null)
 
 const selected = atom<SessionRow | null>(null)
 const prompt = atom('prompt', '')
 const force = atom(false)
 const sending = atom(false)
 const output = atom<WatchUpdate | null>(null)
+/** Set when the worker refused a send with `conflict`, so "Send anyway" shows even on a stale row. */
+const conflict = atom(false)
 
 const visible = derived(() => {
   const hits = read(fullTextHits)
@@ -63,22 +70,33 @@ function errorText(error: unknown): string {
 }
 
 async function refresh(): Promise<void> {
+  const seq = ++refreshSeq
   try {
     const answer = await plugin.request('sessions.list')
+    if (seq !== refreshSeq) return
     set(sessions, answer.sessions)
     set(truncated, answer.truncated)
     const current = read(selected)
     if (current) set(selected, answer.sessions.find((s) => s.sessionId === current.sessionId) ?? current)
   } catch (error) {
-    set(sessions, [])
+    if (seq !== refreshSeq) return
+    // Keep the last good list rather than showing "No sessions match".
+    if (read(sessions) === null) set(sessions, [])
     set(message, { tone: 'danger', text: `Could not list sessions: ${errorText(error)}` })
   }
+}
+
+/** Full-text search after typing pauses, so each keystroke does not run `orca search`. */
+function scheduleFullText(text: string): void {
+  if (searchTimer) clearTimeout(searchTimer)
+  searchTimer = setTimeout(() => void runFullText(text), SEARCH_DEBOUNCE_MS)
 }
 
 async function runFullText(text: string): Promise<void> {
   const seq = ++searchSeq
   if (text.trim().length < 3) {
     set(fullTextHits, null)
+    set(searching, false)
     return
   }
   set(searching, true)
@@ -94,14 +112,11 @@ async function runFullText(text: string): Promise<void> {
   }
 }
 
-// no same-workspace block. Any live session may be prompted; only mid-turn needs confirming.
-function inOrigin(_row: SessionRow): boolean {
-  return false
-}
-
 async function pick(row: SessionRow): Promise<void> {
+  const seq = ++pickSeq
   set(selected, row)
   set(force, false)
+  set(conflict, false)
   set(output, null)
   set(message, null)
   if (!row.terminalId || !row.terminalWorkspaceId) return
@@ -110,10 +125,18 @@ async function pick(row: SessionRow): Promise<void> {
       terminalId: row.terminalId,
       workspaceId: row.terminalWorkspaceId
     })
+    if (seq !== pickSeq) return
     set(output, { lines: answer.lines, state: answer.state, phase: 'idle' })
   } catch (error) {
-    set(message, { tone: 'danger', text: `Could not read the terminal: ${errorText(error)}` })
+    if (seq === pickSeq) set(message, { tone: 'danger', text: `Could not read the terminal: ${errorText(error)}` })
   }
+}
+
+function back(): void {
+  pickSeq++
+  set(selected, null)
+  set(output, null)
+  set(conflict, false)
 }
 
 async function send(): Promise<void> {
@@ -127,15 +150,16 @@ async function send(): Promise<void> {
       terminalId: row.terminalId,
       workspaceId: row.terminalWorkspaceId,
       prompt: text,
-      originWorkspaceId: read(origin),
       force: read(force)
     })
     set(prompt, '')
     set(force, false)
+    set(conflict, false)
     set(message, null)
     set(output, { lines: read(output)?.lines ?? [], state: 'working', phase: 'running' })
   } catch (error) {
     const code = (error as { code?: string }).code
+    if (code === 'conflict') set(conflict, true)
     set(message, { tone: code === 'conflict' ? 'warning' : 'danger', text: errorText(error) })
   } finally {
     set(sending, false)
@@ -150,11 +174,7 @@ export function setup(ctx: PanelContext): void {
       if (payload.phase !== 'running') void refresh()
     })
   )
-  // Remember where the panel was opened from: sessions there are never prompted.
-  void plugin
-    .request('origin.read')
-    .then((answer) => set(origin, answer.workspaceId))
-    .catch(() => undefined)
+  ctx.subscriptions.push({ dispose: () => searchTimer && clearTimeout(searchTimer) })
   void refresh()
 }
 
@@ -196,18 +216,20 @@ function SessionItem(row: SessionRow) {
 
 function Conversation(row: SessionRow) {
   const out = read(output)
-  const blocked = inOrigin(row)
-  const working = (out?.phase === 'running' ? out.state : row.state) === 'working'
+  // The freshest state wins: the watch, then the pick-time read, then the list row.
+  const state = out?.state ?? row.state
+  const confirm = read(conflict) || needsForce(state === 'gone' ? null : state)
   const phaseText =
     out?.phase === 'running' ? 'Waiting for the reply…'
-    : out?.phase === 'timeout' ? 'Stopped watching after 10 minutes; the agent may still be working.'
+    : out?.phase === 'timeout' ? 'Stopped watching at the time limit; the agent may still be working.'
     : out?.phase === 'gone' ? 'The terminal no longer runs this agent.'
+    : out?.phase === 'error' ? 'Reading the terminal kept failing; stopped watching.'
     : null
   return (
     <Stack gap="sm">
       <Row justify="between">
         <Heading level={3}>{rowLabels(row).primary}</Heading>
-        <Button size="sm" variant="ghost" icon="close" onPress={() => set(selected, null)}>
+        <Button size="sm" variant="ghost" icon="close" onPress={back}>
           Back
         </Button>
       </Row>
@@ -217,13 +239,6 @@ function Conversation(row: SessionRow) {
         </Text>
         {stateBadge(row)}
       </Row>
-      {blocked ? (
-        <Callout tone="warning" title="Not promptable from here">
-          <Text size="sm">
-            This session runs in the workspace you opened the panel from, so it may be your own. Open the panel from another workspace to prompt it.
-          </Text>
-        </Callout>
-      ) : null}
       {out && out.lines.length ? (
         <CodeView label="Newest output" code={out.lines.join('\n')} wrap maxHeight="lg" />
       ) : null}
@@ -233,34 +248,32 @@ function Conversation(row: SessionRow) {
           <Text muted size="xs">{phaseText}</Text>
         </Row>
       ) : null}
-      {blocked ? null : (
-        <Stack gap="xs">
-          <Textarea
-            label="Prompt"
-            rows={3}
-            placeholder="Sent into the session's terminal, then Enter"
-            value={read(prompt)}
-            onChange={(value) => set(prompt, value)}
+      <Stack gap="xs">
+        <Textarea
+          label="Prompt"
+          rows={3}
+          placeholder="Sent into the session's terminal, then Enter"
+          value={read(prompt)}
+          onChange={(value) => set(prompt, value)}
+        />
+        {confirm ? (
+          <Checkbox
+            label="Send anyway"
+            description="The agent is mid-turn or showing a prompt; your text interrupts it or answers that prompt."
+            checked={read(force)}
+            onChange={(checked) => set(force, checked)}
           />
-          {working ? (
-            <Checkbox
-              label="Send anyway"
-              description="The agent is mid-turn; sending now interrupts or queues behind it."
-              checked={read(force)}
-              onChange={(checked) => set(force, checked)}
-            />
-          ) : null}
-          <Row gap="xs">
-            <Button
-              icon="play"
-              disabled={read(sending) || !read(prompt).trim() || (working && !read(force))}
-              onPress={send}
-            >
-              Send
-            </Button>
-          </Row>
-        </Stack>
-      )}
+        ) : null}
+        <Row gap="xs">
+          <Button
+            icon="play"
+            disabled={read(sending) || !read(prompt).trim() || (confirm && !read(force))}
+            onPress={send}
+          >
+            Send
+          </Button>
+        </Row>
+      </Stack>
     </Stack>
   )
 }
@@ -294,11 +307,11 @@ export default function Panel() {
             label="Search sessions"
             labelHidden
             type="search"
-            placeholder={ft ? 'Search session text (3+ characters)' : 'Filter by title, agent, workspace, branch'}
+            placeholder={ft ? 'Search session text (3+ characters)' : 'Filter by tab, workspace, title, agent, branch'}
             value={read(query)}
             onChange={(value) => {
               set(query, value)
-              if (read(fullTextOn)) void runFullText(value)
+              if (read(fullTextOn)) scheduleFullText(value)
             }}
             onSubmit={(value) => (read(fullTextOn) ? runFullText(value) : undefined)}
           />
@@ -318,7 +331,7 @@ export default function Panel() {
             <EmptyState icon="search" title="No sessions match" />
           ) : (
             <Stack gap="sm">
-              {groupSessions(liveFirst(rows).slice(0, SHOWN)).map((group) => (
+              {groupSessions(liveFirst(rows).slice(0, SHOWN_ROWS)).map((group) => (
                 <List key={group.key} label={group.label}>
                   {group.rows.map(SessionItem)}
                 </List>
@@ -326,7 +339,7 @@ export default function Panel() {
             </Stack>
           )}
           <Text muted size="xs">
-            {rows.length > SHOWN ? `Showing ${SHOWN} of ${rows.length}. ` : ''}
+            {rows.length > SHOWN_ROWS ? `Showing ${SHOWN_ROWS} of ${rows.length}. ` : ''}
             {read(truncated) ? 'Orca returned a partial history. ' : ''}
             {ft && !read(fullTextHits) ? 'Type 3+ characters to search session text. ' : ''}
             Only sessions running in an Orca terminal can be prompted.

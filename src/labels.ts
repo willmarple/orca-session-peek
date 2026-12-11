@@ -1,7 +1,7 @@
 // How a session row reads in the panel, and how rows group. Pure, shared by worker and panel.
 import type { SessionRow } from './protocol'
 
-/** A tab name cut at its first " - " ("DESK - Main session…" -> "DESK"), trimmed. */
+/** A tab name cut at its first " - " ("DESK - Main session" -> "DESK"), trimmed. */
 export function cleanTabTitle(title: string | null | undefined): string | null {
   const cut = (title ?? '').split(' - ')[0].trim()
   return cut || null

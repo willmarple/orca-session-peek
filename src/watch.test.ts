@@ -74,3 +74,22 @@ test('replyLines starts at the last echo of the prompt and drops trailing blanks
   assert.deepEqual(replyLines(['a', 'b'], 'missing'), ['a', 'b'])
   assert.equal(replyLines(Array.from({ length: 500 }, (_, i) => String(i)), '').length, 80)
 })
+
+test('a watch cancelled during a read posts nothing', async () => {
+  const c = clock()
+  const reports: WatchUpdate[] = []
+  let cancel = false
+  const last = await watchReply({
+    readState: async () => {
+      cancel = true // a newer prompt lands while this read is in flight
+      return 'done'
+    },
+    readLines: async () => ['stale'],
+    report: (u) => reports.push(u),
+    sleep: c.sleep,
+    now: c.now,
+    cancelled: () => cancel
+  })
+  assert.equal(last.phase, 'cancelled')
+  assert.deepEqual(reports, [])
+})

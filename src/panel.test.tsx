@@ -19,7 +19,6 @@ function host(requests: Record<string, (input: any) => unknown> = {}) {
   return mockHost({
     requests: {
       'sessions.list': () => ({ sessions: rows, truncated: false }),
-      'origin.read': () => ({ workspaceId: 'w1' }),
       'peek.read': () => ({ lines: ['earlier output'], state: 'done' }),
       ...requests
     } as never
@@ -50,14 +49,14 @@ test('pick a live session, send a prompt, show the reply as it streams', async (
   assert.ok(view.find({ label: 'Newest output' }))
   await view.type({ label: 'Prompt' }, 'status?')
   await view.press({ role: 'button', text: 'Send' })
-  assert.deepEqual(sent, [{ sessionId: 'a', terminalId: 't1', workspaceId: 'w2', prompt: 'status?', originWorkspaceId: 'w1', force: false }])
+  assert.deepEqual(sent, [{ sessionId: 'a', terminalId: 't1', workspaceId: 'w2', prompt: 'status?', force: false }])
   await view.post('peek.output', { terminalId: 't1', lines: ['status?', 'all green'], state: 'done', phase: 'idle' })
   assert.match(String(view.find({ label: 'Newest output' })?.props?.code ?? JSON.stringify(view.tree())), /all green/)
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
 })
 
-test('a session in the origin workspace can be prompted', async () => {
+test('any live session can be prompted, in any workspace', async () => {
   view = await mount(panelModule, { host: host() })
   await view.press({ testId: 'c' })
   assert.ok(view.find({ label: 'Prompt' }))
@@ -76,3 +75,24 @@ test('a refused send shows the reason', async () => {
   await view.press({ role: 'button', text: 'Send' })
   assert.match(JSON.stringify(view.tree()), /mid-turn/)
 })
+
+test('a conflict from the worker reveals "Send anyway" even when the row looked idle', async () => {
+  let calls = 0
+  view = await mount(panelModule, {
+    host: host({
+      'peek.send': (input: { force: boolean }) => {
+        calls++
+        if (!input.force) throw hostError('conflict', 'The agent is mid-turn.')
+        return { sent: true }
+      }
+    })
+  })
+  await view.press({ testId: 'a' })
+  await view.type({ label: 'Prompt' }, 'go')
+  await view.press({ role: 'button', text: 'Send' })
+  assert.ok(view.find({ label: 'Send anyway' }))
+  await view.toggle({ label: 'Send anyway' })
+  await view.press({ role: 'button', text: 'Send' })
+  assert.equal(calls, 2)
+})
+

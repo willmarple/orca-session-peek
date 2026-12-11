@@ -1,2 +1,12 @@
+# Dependencies and generated typings
 node_modules/
 .orca/
+
+# Local and editor files
+.DS_Store
+*.log
+.env
+.env.*
+.vscode/
+.idea/
+*.swp
