@@ -116,14 +116,11 @@ test('peek.send refuses a working agent unless forced', async () => {
   await worker.deactivate()
 })
 
-test('peek.send never types into the origin workspace', async () => {
+test('peek.send types into the origin workspace too', async () => {
   const h = host({ w2: [agent('t2', 's2', 'done')] })
   const worker = await mountWorker(main, { host: h })
-  await assert.rejects(
-    worker.request('peek.send', { ...SEND, originWorkspaceId: 'w2', force: true }),
-    (e: unknown) => (e as { code?: string }).code === 'not_permitted'
-  )
-  assert.equal(h.callsOf('terminal.sendText').length, 0)
+  await worker.request('peek.send', { ...SEND, originWorkspaceId: 'w2' })
+  assert.equal(h.callsOf('terminal.sendText').length, 1)
   await worker.deactivate()
 })
 

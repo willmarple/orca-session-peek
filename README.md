@@ -46,7 +46,7 @@ orca plugin dev watch . --check
 ## Known limits
 
 - **Sidebar panel, not a floating overlay.** Orca plugins cannot draw a floating window.
-- **The origin guard is per workspace.** Orca's API does not say which terminal is focused, so every session in the workspace focused when the panel opened is blocked, not just the one you were typing in. Open the panel from another workspace to prompt those.
+- **No self-send guard.** Orca's API does not say which terminal is focused, so the panel can't tell your own session from its neighbours. Any live session can be prompted, including the one you're in; only a mid-turn agent needs "Send anyway".
 - **Output is the terminal's text.** The reply is the newest 80 lines after the prompt's echo, with the agent's interface drawn as text.
 - **The shortcut runs a CLI command.** The plugin API cannot open a panel, so the command runs `orca plugin open local.session-peek --panel peek`. Under another install key the shortcut fails; open the panel from the sidebar instead.
 - **Other machines.** History and full-text search cover this machine only.

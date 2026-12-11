@@ -17,8 +17,8 @@ test('refuses a working agent unless confirmed', () => {
   assert.equal(sendRefusal(target('working'), 'w1', true), null)
 })
 
-test('never sends into the origin workspace, even confirmed', () => {
-  assert.equal(sendRefusal({ ...target('done'), workspaceId: 'w1' }, 'w1', true)?.code, 'not_permitted')
+test('sends into the workspace the panel was opened from', () => {
+  assert.equal(sendRefusal({ ...target('done'), workspaceId: 'w1' }, 'w1', false), null)
 })
 
 test('refuses when the terminal runs no agent or another session', () => {

@@ -12,15 +12,9 @@ export type Refusal = { code: 'not_permitted' | 'conflict' | 'action_failed'; me
 /** Why a prompt must not be sent, or null when it may. */
 export function sendRefusal(
   target: SendTarget,
-  originWorkspaceId: string | null,
+  _originWorkspaceId: string | null,
   force: boolean
 ): Refusal | null {
-  if (originWorkspaceId && target.workspaceId === originWorkspaceId) {
-    return {
-      code: 'not_permitted',
-      message: 'This session is in the workspace you opened the panel from, so it may be your own. Not sent.'
-    }
-  }
   if (!target.live) return { code: 'action_failed', message: 'That terminal no longer runs an agent. Not sent.' }
   if (target.live.sessionId && target.live.sessionId !== target.sessionId) {
     return { code: 'action_failed', message: 'That terminal now runs a different session. Refresh. Not sent.' }

@@ -88,9 +88,9 @@ async function runFullText(text: string): Promise<void> {
   }
 }
 
-function inOrigin(row: SessionRow): boolean {
-  const from = read(origin)
-  return !!from && row.terminalWorkspaceId === from
+// no same-workspace block. Any live session may be prompted; only mid-turn needs confirming.
+function inOrigin(_row: SessionRow): boolean {
+  return false
 }
 
 async function pick(row: SessionRow): Promise<void> {

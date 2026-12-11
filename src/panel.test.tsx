@@ -57,11 +57,10 @@ test('pick a live session, send a prompt, show the reply as it streams', async (
   assert.deepEqual(view.refusals, [])
 })
 
-test('a session in the origin workspace shows no prompt box', async () => {
+test('a session in the origin workspace can be prompted', async () => {
   view = await mount(panelModule, { host: host() })
   await view.press({ testId: 'c' })
-  assert.equal(view.find({ label: 'Prompt' }), null)
-  assert.ok(view.find({ text: 'Not promptable from here' }) || /Not promptable/.test(JSON.stringify(view.tree())))
+  assert.ok(view.find({ label: 'Prompt' }))
 })
 
 test('a refused send shows the reason', async () => {
