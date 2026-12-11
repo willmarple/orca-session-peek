@@ -18,9 +18,10 @@ export function rowLabels(row: SessionRow): RowLabels {
   const title = row.title || '(untitled)'
   const showBranch = row.branch && row.branch !== 'HEAD' && row.workspaceKind !== 'folder'
   const secondary = [row.workspaceName, row.agent, showBranch ? row.branch : null].filter(Boolean).join(' · ')
-  return row.tabName
+  // A chat's tab name is often its title: show it once.
+  return row.tabName && row.tabName !== title
     ? { primary: row.tabName, secondary, tertiary: title }
-    : { primary: title, secondary, tertiary: null }
+    : { primary: row.tabName ?? title, secondary, tertiary: null }
 }
 
 export type SessionGroup = { key: string; label: string; rows: SessionRow[] }
@@ -34,7 +35,7 @@ export function groupSessions(rows: readonly SessionRow[]): SessionGroup[] {
     if (!group) groups.set(key, (group = { key, label: row.workspaceName ?? 'No workspace', rows: [] }))
     group.rows.push(row)
   }
-  const live = (r: SessionRow) => (r.terminalId ? 1 : 0)
+  const live = (r: SessionRow) => (r.kind ? 1 : 0)
   for (const group of groups.values()) {
     group.rows.sort((a, b) => live(b) - live(a) || b.updatedAt - a.updatedAt)
   }

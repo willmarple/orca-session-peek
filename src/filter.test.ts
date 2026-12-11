@@ -12,6 +12,7 @@ const row = (over: Partial<SessionRow>): SessionRow => ({
   updatedAt: 0,
   tabName: null,
   workspaceKind: null,
+  kind: null,
   terminalId: null,
   terminalWorkspaceId: null,
   state: null,

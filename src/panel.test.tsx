@@ -4,12 +4,12 @@ import type { SessionRow } from './protocol'
 
 const row = (over: Partial<SessionRow>): SessionRow => ({
   sessionId: 's', agent: 'claude', title: 't', workspaceId: 'w', workspaceName: 'web', branch: null,
-  updatedAt: 1, tabName: null, workspaceKind: null, terminalId: null, terminalWorkspaceId: null, state: null, ...over
+  updatedAt: 1, tabName: null, workspaceKind: null, kind: null, terminalId: null, terminalWorkspaceId: null, state: null, ...over
 })
 const rows = [
-  row({ sessionId: 'a', title: 'Fix login', terminalId: 't1', terminalWorkspaceId: 'w2', state: 'done', updatedAt: 2 }),
+  row({ sessionId: 'a', title: 'Fix login', kind: 'terminal', terminalId: 't1', terminalWorkspaceId: 'w2', state: 'done', updatedAt: 2 }),
   row({ sessionId: 'b', title: 'Docs pass', updatedAt: 1 }),
-  row({ sessionId: 'c', title: 'My own', terminalId: 't3', terminalWorkspaceId: 'w1', state: 'done' })
+  row({ sessionId: 'c', title: 'My own', kind: 'terminal', terminalId: 't3', terminalWorkspaceId: 'w1', state: 'done' })
 ]
 
 let view: TestPanel | undefined
@@ -49,8 +49,8 @@ test('pick a live session, send a prompt, show the reply as it streams', async (
   assert.ok(view.find({ label: 'Newest output' }))
   await view.type({ label: 'Prompt' }, 'status?')
   await view.press({ role: 'button', text: 'Send' })
-  assert.deepEqual(sent, [{ sessionId: 'a', terminalId: 't1', workspaceId: 'w2', prompt: 'status?', force: false }])
-  await view.post('peek.output', { terminalId: 't1', lines: ['status?', 'all green'], state: 'done', phase: 'idle' })
+  assert.deepEqual(sent, [{ target: { kind: 'terminal', sessionId: 'a', terminalId: 't1', workspaceId: 'w2' }, prompt: 'status?', force: false }])
+  await view.post('peek.output', { key: 'terminal:t1', lines: ['status?', 'all green'], state: 'done', phase: 'idle' })
   assert.match(String(view.find({ label: 'Newest output' })?.props?.code ?? JSON.stringify(view.tree())), /all green/)
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])

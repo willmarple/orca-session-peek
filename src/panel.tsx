@@ -27,7 +27,7 @@ import {
 import { filterSessions } from './filter'
 import { groupSessions, rowLabels } from './labels'
 import { needsForce } from './rules'
-import type { SessionRow } from './protocol'
+import { rowTarget, targetKey, type SessionRow } from './protocol'
 import type { WatchUpdate } from './watch'
 
 /** Most session rows drawn at once. */
@@ -62,7 +62,7 @@ const visible = derived(() => {
 
 /** Live sessions first, then newest, so the cap never hides a live one behind old history. */
 function liveFirst(rows: readonly SessionRow[]): SessionRow[] {
-  return [...rows].sort((a, b) => Number(!!b.terminalId) - Number(!!a.terminalId) || b.updatedAt - a.updatedAt)
+  return [...rows].sort((a, b) => Number(!!b.kind) - Number(!!a.kind) || b.updatedAt - a.updatedAt)
 }
 
 function errorText(error: unknown): string {
@@ -119,16 +119,14 @@ async function pick(row: SessionRow): Promise<void> {
   set(conflict, false)
   set(output, null)
   set(message, null)
-  if (!row.terminalId || !row.terminalWorkspaceId) return
+  const target = rowTarget(row)
+  if (!target) return
   try {
-    const answer = await plugin.request('peek.read', {
-      terminalId: row.terminalId,
-      workspaceId: row.terminalWorkspaceId
-    })
+    const answer = await plugin.request('peek.read', { target })
     if (seq !== pickSeq) return
     set(output, { lines: answer.lines, state: answer.state, phase: 'idle' })
   } catch (error) {
-    if (seq === pickSeq) set(message, { tone: 'danger', text: `Could not read the terminal: ${errorText(error)}` })
+    if (seq === pickSeq) set(message, { tone: 'danger', text: `Could not read the session: ${errorText(error)}` })
   }
 }
 
@@ -142,16 +140,11 @@ function back(): void {
 async function send(): Promise<void> {
   const row = read(selected)
   const text = read(prompt)
-  if (!row?.terminalId || !row.terminalWorkspaceId || !text.trim()) return
+  const target = row ? rowTarget(row) : null
+  if (!target || !text.trim()) return
   set(sending, true)
   try {
-    await plugin.request('peek.send', {
-      sessionId: row.sessionId,
-      terminalId: row.terminalId,
-      workspaceId: row.terminalWorkspaceId,
-      prompt: text,
-      force: read(force)
-    })
+    await plugin.request('peek.send', { target, prompt: text, force: read(force) })
     set(prompt, '')
     set(force, false)
     set(conflict, false)
@@ -169,7 +162,9 @@ async function send(): Promise<void> {
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(
     plugin.on('peek.output', (payload) => {
-      if (payload.terminalId !== read(selected)?.terminalId) return
+      const current = read(selected)
+      const target = current ? rowTarget(current) : null
+      if (!target || payload.key !== targetKey(target)) return
       set(output, { lines: payload.lines.length ? payload.lines : (read(output)?.lines ?? []), state: payload.state, phase: payload.phase })
       if (payload.phase !== 'running') void refresh()
     })
@@ -179,15 +174,20 @@ export function setup(ctx: PanelContext): void {
 }
 
 function stateBadge(row: SessionRow) {
-  if (!row.terminalId) return <Badge tone="neutral">not running</Badge>
+  if (!row.kind) return <Badge tone="neutral">not running</Badge>
   const tone = row.state === 'working' ? 'accent' : row.state === 'done' ? 'success' : 'warning'
-  return <Badge tone={tone}>{row.state ?? 'live'}</Badge>
+  return (
+    <Row gap="xs">
+      <Badge tone="neutral">{row.kind}</Badge>
+      <Badge tone={tone}>{row.state ?? 'live'}</Badge>
+    </Row>
+  )
 }
 
 function SessionItem(row: SessionRow) {
   const label = rowLabels(row)
   return (
-    <ListItem key={row.sessionId} icon="agent" disabled={!row.terminalId} onPress={() => pick(row)}>
+    <ListItem key={row.sessionId} icon="agent" disabled={!row.kind} onPress={() => pick(row)}>
       <Row gap="xs" justify="between">
         <Text weight="semibold" truncate>
           {label.primary}
@@ -252,14 +252,14 @@ function Conversation(row: SessionRow) {
         <Textarea
           label="Prompt"
           rows={3}
-          placeholder="Sent into the session's terminal, then Enter"
+          placeholder={row.kind === 'chat' ? 'Sent to the chat' : "Typed into the session's terminal, then Enter"}
           value={read(prompt)}
           onChange={(value) => set(prompt, value)}
         />
         {confirm ? (
           <Checkbox
             label="Send anyway"
-            description="The agent is mid-turn or showing a prompt; your text interrupts it or answers that prompt."
+            description={row.kind === "chat" ? "The agent is mid-turn or showing a prompt; the message queues behind the turn or answers that prompt." : "The agent is mid-turn or showing a prompt; your text interrupts it or answers that prompt."}
             checked={read(force)}
             onChange={(checked) => set(force, checked)}
           />
@@ -342,7 +342,7 @@ export default function Panel() {
             {rows.length > SHOWN_ROWS ? `Showing ${SHOWN_ROWS} of ${rows.length}. ` : ''}
             {read(truncated) ? 'Orca returned a partial history. ' : ''}
             {ft && !read(fullTextHits) ? 'Type 3+ characters to search session text. ' : ''}
-            Only sessions running in an Orca terminal can be prompted.
+            Only sessions open in an Orca terminal or chat can be prompted.
           </Text>
         </Stack>
       )}

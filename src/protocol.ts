@@ -1,7 +1,26 @@
 // The panel <-> worker contract, declared once: src/panel.tsx and src/worker.ts both read it.
 import type { AgentState, WatchUpdate } from './watch'
 
-/** One agent session as the panel lists it. */
+/** Where a prompt goes: a terminal (typed with Enter) or a chat (`orca agent send`). */
+export type PeekTarget =
+  | { kind: 'terminal'; sessionId: string; terminalId: string; workspaceId: string }
+  | { kind: 'chat'; sessionId: string }
+
+/** One key per target, for matching `peek.output` to the open conversation. */
+export function targetKey(target: PeekTarget): string {
+  return target.kind === 'chat' ? `chat:${target.sessionId}` : `terminal:${target.terminalId}`
+}
+
+/** The target a row can be prompted at, or null when it is not running. */
+export function rowTarget(row: SessionRow): PeekTarget | null {
+  if (row.kind === 'chat') return { kind: 'chat', sessionId: row.sessionId }
+  if (row.kind === 'terminal' && row.terminalId && row.terminalWorkspaceId) {
+    return { kind: 'terminal', sessionId: row.sessionId, terminalId: row.terminalId, workspaceId: row.terminalWorkspaceId }
+  }
+  return null
+}
+
+/** One agent session as the panel lists it. For a chat, `sessionId` is its Orca session id. */
 export type SessionRow = {
   sessionId: string
   agent: string
@@ -14,9 +33,11 @@ export type SessionRow = {
   tabName: string | null
   branch: string | null
   updatedAt: number
-  /** The live Orca terminal running this session, or null when none does (not promptable). */
+  /** How the session can be prompted: a live Orca terminal, an Orca chat tab, or null (not running). */
+  kind: 'terminal' | 'chat' | null
+  /** The live Orca terminal running this session (kind terminal). */
   terminalId: string | null
-  /** Workspace that terminal lives in. */
+  /** Workspace the terminal or chat lives in. */
   terminalWorkspaceId: string | null
   state: AgentState | null
   /** Full-text matches only: the matching passage. */
@@ -33,27 +54,22 @@ declare module 'orca' {
       output: { ok: boolean; sessions: SessionRow[]; error?: string }
     }
     /**
-     * Types `prompt` into the session's live terminal and presses Enter, then watches the reply
-     * (posted as `peek.output`). Refused with `conflict` while the agent is working or waiting
-     * on a prompt unless `force`, and with `action_failed` if the terminal runs another session.
+     * Sends `prompt` to a live session, then watches the reply (posted as `peek.output`). A terminal
+     * gets the text typed with Enter; a chat gets it through `orca agent send`. Refused with
+     * `conflict` while the agent is working or waiting on a prompt unless `force`, and with
+     * `action_failed` if the target no longer runs that session.
      */
     'peek.send': {
-      input: {
-        sessionId: string
-        terminalId: string
-        workspaceId: string
-        prompt: string
-        force?: boolean
-      }
+      input: { target: PeekTarget; prompt: string; force?: boolean }
       output: { sent: boolean }
     }
-    /** Reads the newest output of a live agent terminal once, without sending anything. */
+    /** Reads a live session's newest output (terminal text, or a chat's conversation) once. */
     'peek.read': {
-      input: { terminalId: string; workspaceId: string }
+      input: { target: PeekTarget }
       output: { lines: string[]; state: AgentState | null }
     }
   }
   interface PluginPanelEvents {
-    'peek.output': WatchUpdate & { terminalId: string }
+    'peek.output': WatchUpdate & { key: string }
   }
 }

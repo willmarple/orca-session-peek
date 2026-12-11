@@ -25,7 +25,7 @@ export function sendRefusal(target: SendTarget, force: boolean): Refusal | null 
       code: 'conflict',
       message:
         target.live.state === 'working'
-          ? 'The agent is mid-turn. Tick "Send anyway" to interrupt it.'
+          ? 'The agent is mid-turn. Tick "Send anyway" to send now.'
           : 'The agent is waiting on a question or permission prompt; your text would answer it. Tick "Send anyway" to send.'
     }
   }

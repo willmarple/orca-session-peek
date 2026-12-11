@@ -1,12 +1,14 @@
-// Runs Orca's own CLI from the worker. Used for two things the host API does not offer:
-// full-text session search (`orca search`) and showing this plugin's panel (`orca plugin open`).
+// Runs Orca's own CLI from the worker, for what the plugin host API does not offer: full-text
+// search (`orca search`), tab names (`orca terminal list`), chat agents (`orca agent ...`, see
+// src/chat.ts) and showing this plugin's panel (`orca plugin open`).
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 
 export const PLUGIN_KEY = 'local.session-peek'
 export const PANEL_ID = 'peek'
 
-export type CliRunner = (args: readonly string[]) => Promise<string>
+export type CliOptions = { timeoutMs?: number }
+export type CliRunner = (args: readonly string[], options?: CliOptions) => Promise<string>
 
 const CANDIDATES = [
   process.env.ORCA_CLI,
@@ -22,11 +24,12 @@ function orcaBinary(): string {
 const TIMEOUT_MS = 15_000
 
 // execFile passes args straight to the process: no shell, so nothing in them is interpreted.
-const defaultRunner: CliRunner = (args) =>
+const defaultRunner: CliRunner = (args, options) =>
   new Promise((resolve, reject) => {
-    execFile(orcaBinary(), args, { timeout: TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 }, (error, stdout, stderr) => {
+    const timeout = options?.timeoutMs ?? TIMEOUT_MS
+    execFile(orcaBinary(), args, { timeout, maxBuffer: 8 * 1024 * 1024 }, (error, stdout, stderr) => {
       // Stdout from a killed or overflowing run is truncated: never hand it on.
-      if (error?.killed) return reject(new Error(`orca ${args[0]} timed out after ${TIMEOUT_MS / 1000}s`))
+      if (error?.killed) return reject(new Error(`orca ${args[0]} timed out after ${timeout / 1000}s`))
       if (error?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return reject(new Error(`orca ${args[0]} printed too much output`))
       // `--json` commands print an error envelope on stdout with a non-zero exit; let the caller read it.
       if (error && !stdout) return reject(new Error(stderr.trim() || error.message))
@@ -55,8 +58,8 @@ export function setCliRunner(next?: CliRunner): void {
   runner = next ?? defaultRunner
 }
 
-export function runCli(args: readonly string[]): Promise<string> {
-  return runner(args)
+export function runCli(args: readonly string[], options?: CliOptions): Promise<string> {
+  return runner(args, options)
 }
 
 export type SearchHit = {

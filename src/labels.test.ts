@@ -4,7 +4,7 @@ import type { SessionRow } from './protocol'
 
 const row = (over: Partial<SessionRow>): SessionRow => ({
   sessionId: 's', agent: 'claude', title: 'Session title', workspaceId: null, workspaceName: null,
-  workspaceKind: null, tabName: null, branch: null, updatedAt: 0, terminalId: null,
+  workspaceKind: null, tabName: null, branch: null, updatedAt: 0, kind: null, terminalId: null,
   terminalWorkspaceId: null, state: null, ...over
 })
 
@@ -31,12 +31,25 @@ test('a row with no terminal leads with its session title', () => {
 
 test('groups by workspace: live groups first, live rows first, then newest', () => {
   const rows = [
-    row({ sessionId: 'old-live', workspaceName: 'My Project', terminalWorkspaceId: 'root', terminalId: 't1', updatedAt: 1 }),
+    row({ sessionId: 'old-live', workspaceName: 'My Project', terminalWorkspaceId: 'root', kind: 'terminal', terminalId: 't1', updatedAt: 1 }),
     row({ sessionId: 'new-dead', workspaceName: 'My Project', workspaceId: 'root', updatedAt: 9 }),
     row({ sessionId: 'web-dead', workspaceName: 'web', workspaceId: 'web', updatedAt: 50 }),
-    row({ sessionId: 'new-live', workspaceName: 'My Project', terminalWorkspaceId: 'root', terminalId: 't2', updatedAt: 5 })
+    row({ sessionId: 'new-live', workspaceName: 'My Project', terminalWorkspaceId: 'root', kind: 'terminal', terminalId: 't2', updatedAt: 5 })
   ]
   const groups = groupSessions(rows)
   assert.deepEqual(groups.map((g) => g.label), ['My Project', 'web'])
   assert.deepEqual(groups[0].rows.map((r) => r.sessionId), ['new-live', 'old-live', 'new-dead'])
+})
+
+test('a chat whose tab name equals its title shows it once', () => {
+  const chat = row({ kind: 'chat', tabName: 'Overview', title: 'Overview', workspaceName: 'My Project', workspaceKind: 'folder' })
+  assert.deepEqual(rowLabels(chat), { primary: 'Overview', secondary: 'My Project · claude', tertiary: null })
+})
+
+test('open chats count as live when grouping', () => {
+  const groups = groupSessions([
+    row({ sessionId: 'dead', workspaceName: 'web', workspaceId: 'web', updatedAt: 50 }),
+    row({ sessionId: 'chat', kind: 'chat', workspaceName: 'docs', terminalWorkspaceId: 'docs', updatedAt: 1 })
+  ])
+  assert.deepEqual(groups.map((g) => g.label), ['docs', 'web'])
 })

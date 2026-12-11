@@ -1,10 +1,10 @@
 # Session Peek
 
-An [Orca](https://github.com/stablyai/orca) plugin for prompting another agent session without leaving the one you are in. Search all your agent sessions from a sidebar panel, pick one that is running in an Orca terminal, type a prompt, and read its reply in the panel.
+An [Orca](https://github.com/stablyai/orca) plugin for prompting another agent session without leaving the one you are in. Search all your agent sessions from a sidebar panel, pick one that is open in an Orca terminal or an Orca chat tab, type a prompt, and read its reply in the panel.
 
 ## What it does
 
-- **Search.** Lists every session in Orca's Agent Session History (Claude Code, Codex and the other agents Orca tracks), grouped by workspace with live sessions first. Each row reads the way Orca's sidebar does:
+- **Search.** Lists every session in Orca's Agent Session History (Claude Code, Codex and the other agents Orca tracks) plus every open Orca chat, grouped by workspace with live sessions first. Live rows carry a **terminal** or **chat** badge and their state. Each row reads the way Orca's sidebar does:
 
   ```
   DESK                          ← the terminal tab's name, cut at " - "
@@ -14,8 +14,12 @@ An [Orca](https://github.com/stablyai/orca) plugin for prompting another agent s
 
   The search box matches tab name, workspace name, title, agent and branch. If some row holds the whole query as a phrase ("api b" in "API B"), only those rows are shown; otherwise every word must match.
 - **Full text.** A switch searches the contents of sessions with `orca search`, as you type (3 or more characters).
-- **Send.** Pick a live session: the panel shows its newest output and a prompt box. **Send** types the prompt into that session's existing terminal and presses Enter. Nothing is started, resumed or closed, and no tab opens. Sessions not running in an Orca terminal are marked "not running" and cannot be picked.
-- **Read the reply.** After a send, the panel re-reads the terminal every 1.5 seconds until the agent stops working (finished, or waiting for a person), for at most 10 minutes. Send a follow-up from the same box.
+- **Send.** Pick a live session: the panel shows its newest output and a prompt box.
+  - **Terminal:** Send types the prompt into the session's existing terminal and presses Enter.
+  - **Chat:** Send hands the message to the chat with `orca agent send` (queued behind a running turn, never steering it).
+
+  Nothing is started, resumed or closed, and no tab opens. Sessions not open in Orca are marked "not running" and cannot be picked.
+- **Read the reply.** For a terminal, the panel re-reads the screen every 1.5 seconds until the agent stops working (finished, or waiting for a person). For a chat, it waits on the turn with `orca agent wait` (30 seconds at a time) and shows the conversation from `orca agent read`. Either way it stops after 10 minutes. Send a follow-up from the same box.
 - **"Send anyway".** While the agent is mid-turn, or showing a question or permission prompt (where your text would be the answer), Send is disabled until you tick **Send anyway**. The worker checks again just before sending, and refuses if the terminal now runs a different session or no agent.
 
 ## Requirements
@@ -46,7 +50,7 @@ It is a `trusted-worker` plugin: the worker runs as a Node.js process with your 
 | `terminal:send` | Type the prompt and press Enter (`terminal.sendText`) |
 | `terminal:read` | Read the reply (`terminal.read`) |
 
-The worker also runs the `orca` CLI: `orca search` for full text, `orca terminal list --include-visual-layouts` for tab names (the plugin API reports only pane titles), and `orca plugin open` for the shortcut.
+The worker also runs the `orca` CLI, because the plugin API has no calls for these: `orca search` for full text, `orca terminal list --include-visual-layouts` for tab names (the plugin API reports only pane titles), `orca agent list | show | send | wait | read` for chats, and `orca plugin open` for the shortcut. Every value goes in as one `--flag=value` argument with no shell, so a prompt or query starting with `-` is never read as a flag. Sending to a chat needs no capability: it goes through the CLI, which acts as you.
 
 ## Usage
 
@@ -59,8 +63,9 @@ The worker also runs the `orca` CLI: `orca search` for full text, `orca terminal
 ## Known limits
 
 - **Sidebar panel, not a floating window.** Orca plugins cannot draw overlays.
-- **Output is terminal text.** The reply is the newest 80 lines from the last line that echoes the prompt's first 40 characters, including the agent's interface drawn as text. If the echo is not found (a wrapped or slash-command prompt), you see the newest 80 lines.
-- **Multi-line prompts** are typed as-is; how an agent treats the newlines is up to its interface.
+- **Terminal output is screen text.** The reply is the newest 80 lines from the last line that echoes the prompt's first 40 characters, including the agent's interface drawn as text. If the echo is not found (a wrapped or slash-command prompt), you see the newest 80 lines.
+- **Multi-line prompts** are typed into terminals as-is; how an agent treats the newlines is up to its interface.
+- **Chats show their own title** as the tab name; a chat on another Orca host is not listed.
 - **The watch keeps polling with the panel closed**, until the reply settles or the 10-minute limit.
 - **No guard against prompting your own session.** Orca does not tell a plugin which terminal is focused. Picking the session you are typing in sends to it.
 - **The shortcut runs a CLI command.** The plugin API cannot open a panel, so the command runs `orca plugin open local.session-peek --panel peek`. Installed under another key (for example from the plugin catalog), the shortcut fails; open the panel from the sidebar.

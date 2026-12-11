@@ -70,8 +70,18 @@ const LAYOUTS = JSON.stringify({
     ]
   }
 })
+const AGENT_LIST = JSON.stringify({
+  ok: true,
+  result: {
+    agents: [
+      { orcaSessionId: 'chat-1', kind: 'chat', agent: 'claude', state: 'done', worktreeId: 'w2', workspace: 'docs', title: 'Release notes - draft', updatedAt: 30 },
+      { orcaSessionId: 'orca-t2', kind: 'terminal', agent: 'claude', state: 'done', worktreeId: 'w2', workspace: 'docs', title: 'API B', updatedAt: 20 }
+    ]
+  }
+})
 const stubCli = async (args: readonly string[]) => {
   if (args[0] === 'terminal') return LAYOUTS
+  if (args[0] === 'agent' && args[1] === 'list') return AGENT_LIST
   throw new Error(`unexpected CLI call ${args.join(' ')}`)
 }
 setCliRunner(stubCli)
@@ -122,7 +132,7 @@ test('one workspace failing agents.list does not hide the others', async () => {
   await worker.deactivate()
 })
 
-const SEND = { sessionId: 's2', terminalId: 't2', workspaceId: 'w2', prompt: 'hello' }
+const SEND = { target: { kind: 'terminal' as const, sessionId: 's2', terminalId: 't2', workspaceId: 'w2' }, prompt: 'hello' }
 
 test('peek.send types the prompt with Enter, then reports the reply until idle', async () => {
   let reads = 0
@@ -194,7 +204,7 @@ test('deactivate stops a live watch without posting', async () => {
 test('peek.read refuses a terminal that runs no agent', async () => {
   const h = host(LIVE)
   const worker = await mountWorker(main, { host: h })
-  await assert.rejects(worker.request('peek.read', { terminalId: 'plain-shell', workspaceId: 'w2' }))
+  await assert.rejects(worker.request('peek.read', { target: { kind: 'terminal', sessionId: 's2', terminalId: 'plain-shell', workspaceId: 'w2' } }))
   assert.equal(h.callsOf('terminal.read').length, 0)
   await worker.deactivate()
 })
@@ -210,7 +220,7 @@ test('peek.send refuses a terminal that now runs another session', async () => {
 test('peek.read returns the newest output without sending', async () => {
   const h = host(LIVE)
   const worker = await mountWorker(main, { host: h })
-  const answer = await worker.request('peek.read', { terminalId: 't2', workspaceId: 'w2' })
+  const answer = await worker.request('peek.read', { target: { kind: 'terminal', sessionId: 's2', terminalId: 't2', workspaceId: 'w2' } })
   assert.deepEqual(answer, { lines: ['> hello', 'reply line'], state: 'done' })
   assert.equal(h.callsOf('terminal.sendText').length, 0)
   await worker.deactivate()
@@ -220,6 +230,7 @@ test('sessions.fulltext maps orca search hits onto live rows', async () => {
   let args: readonly string[] = []
   setCliRunner(async (a) => {
     if (a[0] === 'terminal') return LAYOUTS
+    if (a[0] === 'agent') return AGENT_LIST
     args = a
     return JSON.stringify({
       ok: true,
@@ -263,5 +274,118 @@ test('the show command opens the panel through the CLI', async () => {
   const worker = await mountWorker(main, { host: host(LIVE) })
   assert.match(String(await worker.command('session-peek.show')), /open/)
   assert.deepEqual(args, ['plugin', 'open', 'local.session-peek', '--panel', 'peek', '--json'])
+  await worker.deactivate()
+})
+
+test('open chats list as promptable rows next to terminals, terminal agents not duplicated', async () => {
+  const worker = await mountWorker(main, { host: host(LIVE) })
+  const { sessions } = await worker.request('sessions.list')
+  const chat = sessions.find((r) => r.sessionId === 'chat-1')
+  assert.equal(chat?.kind, 'chat')
+  assert.equal(chat?.tabName, 'Release notes')
+  assert.equal(chat?.workspaceName, 'docs')
+  assert.equal(chat?.state, 'done')
+  // The terminal agent from `agent list` is already a history row: it is not added again.
+  assert.equal(sessions.filter((r) => r.sessionId === 'orca-t2').length, 0)
+  assert.equal(sessions.find((r) => r.sessionId === 's2')?.kind, 'terminal')
+  await worker.deactivate()
+})
+
+test('mergeChats lets a chat replace a history row with the same id', () => {
+  const base = { agent: 'claude', title: 't', workspaceId: null, workspaceName: null, workspaceKind: null, tabName: null, branch: null, updatedAt: 1, terminalId: null, terminalWorkspaceId: null, state: null }
+  const merged = main.mergeChats(
+    [{ ...base, sessionId: 'x', kind: null }, { ...base, sessionId: 'y', kind: null }],
+    [{ ...base, sessionId: 'x', kind: 'chat', state: 'done' }]
+  )
+  assert.deepEqual(merged.map((r) => `${r.sessionId}:${r.kind}`), ['y:null', 'x:chat'])
+})
+
+const CHAT = { target: { kind: 'chat' as const, sessionId: 'chat-1' }, prompt: '-v please' }
+
+function chatCli(state: string, waits: object[], calls: string[][]) {
+  return async (args: readonly string[]) => {
+    calls.push([...args])
+    if (args[0] === 'terminal') return LAYOUTS
+    if (args[1] === 'list') return AGENT_LIST
+    if (args[1] === 'show') return JSON.stringify({ ok: true, result: { places: [{ orcaSessionId: 'chat-1', kind: 'chat', state }] } })
+    if (args[1] === 'send') return JSON.stringify({ ok: true, result: { status: 'accepted', receipt: { requestId: 'req-1', orcaSessionId: 'chat-1' } } })
+    if (args[1] === 'wait') return JSON.stringify({ ok: true, result: waits.shift() ?? { status: 'done', outcome: 'success' } })
+    if (args[1] === 'read') {
+      return JSON.stringify({ ok: true, result: { state: 'done', entries: [
+        { kind: 'message', role: 'user', text: '-v please' },
+        { kind: 'tool', name: 'Bash', state: 'completed' },
+        { kind: 'message', role: 'assistant', text: 'All green.\nTwo files changed.' }
+      ] } })
+    }
+    throw new Error(`unexpected CLI call ${args.join(' ')}`)
+  }
+}
+
+test('chat send goes through orca agent send as single --flag= argv elements, then waits and reads', async () => {
+  const calls: string[][] = []
+  setCliRunner(chatCli('done', [{ status: 'timed_out', stage: 'running' }, { status: 'done', outcome: 'success' }], calls))
+  const h = host(LIVE)
+  const worker = await mountWorker(main, { host: h })
+  assert.deepEqual(await worker.request('peek.send', CHAT), { sent: true })
+  const send = calls.find((c) => c[1] === 'send')
+  // A prompt starting with "-" stays inside its --text= element.
+  assert.deepEqual(send, ['agent', 'send', '--id=orca_session_id:chat-1', '--text=-v please', '--json'])
+  assert.equal(h.callsOf('terminal.sendText').length, 0)
+  for (let i = 0; i < 40 && !worker.posts.some((p) => (p.payload as { phase: string }).phase !== 'running'); i++) {
+    await new Promise((r) => setTimeout(r, 0))
+  }
+  const posts = worker.posts.map((p) => p.payload as { phase: string; key: string; lines: string[] })
+  assert.deepEqual(posts.map((p) => p.phase), ['running', 'idle'])
+  assert.equal(posts[1].key, 'chat:chat-1')
+  assert.deepEqual(posts[1].lines, ['› -v please', '', '  ↳ Bash (completed)', '• All green.', '  Two files changed.'])
+  assert.ok(calls.filter((c) => c[1] === 'wait').every((c) => c.includes('--request-id=req-1')))
+  await worker.deactivate()
+})
+
+test('chat send refuses a busy or questioning chat unless forced, re-checked with agent show', async () => {
+  for (const state of ['working', 'blocked', 'waiting']) {
+    const calls: string[][] = []
+    setCliRunner(chatCli(state, [], calls))
+    const worker = await mountWorker(main, { host: host(LIVE) })
+    await assert.rejects(worker.request('peek.send', CHAT), (e: unknown) => (e as { code?: string }).code === 'conflict')
+    assert.equal(calls.filter((c) => c[1] === 'send').length, 0)
+    assert.deepEqual(await worker.request('peek.send', { ...CHAT, force: true }), { sent: true })
+    await worker.deactivate()
+  }
+})
+
+test('chat send refuses a chat Orca no longer has open', async () => {
+  const calls: string[][] = []
+  setCliRunner(async (args) => {
+    calls.push([...args])
+    if (args[1] === 'show') return JSON.stringify({ ok: true, result: { places: [] } })
+    return LAYOUTS
+  })
+  const worker = await mountWorker(main, { host: host(LIVE) })
+  await assert.rejects(worker.request('peek.send', CHAT))
+  assert.equal(calls.filter((c) => c[1] === 'send').length, 0)
+  await worker.deactivate()
+})
+
+test('a chat waiting on a person ends the watch as idle', async () => {
+  const calls: string[][] = []
+  setCliRunner(chatCli('done', [{ status: 'timed_out', stage: 'running', blockedOn: 'permission' }], calls))
+  const worker = await mountWorker(main, { host: host(LIVE) })
+  await worker.request('peek.send', CHAT)
+  for (let i = 0; i < 40 && !worker.posts.some((p) => (p.payload as { phase: string }).phase !== 'running'); i++) {
+    await new Promise((r) => setTimeout(r, 0))
+  }
+  const last = worker.posts.at(-1)?.payload as { phase: string; state: string }
+  assert.equal(last.phase, 'idle')
+  assert.equal(last.state, 'blocked')
+  await worker.deactivate()
+})
+
+test('peek.read of a chat returns its conversation', async () => {
+  setCliRunner(chatCli('done', [], []))
+  const worker = await mountWorker(main, { host: host(LIVE) })
+  const answer = await worker.request('peek.read', { target: { kind: 'chat', sessionId: 'chat-1' } })
+  assert.equal(answer.state, 'done')
+  assert.equal(answer.lines.at(-1), '  Two files changed.')
   await worker.deactivate()
 })
