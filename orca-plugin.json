@@ -1,0 +1,44 @@
+{
+  "manifestVersion": 2,
+  "id": "session-peek",
+  "name": "Session Peek",
+  "version": "0.1.0",
+  "description": "Search your agent sessions, open one in the focused workspace, then close it and go back.",
+  "engines": {
+    "orca": ">=1.4.259"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "peek",
+        "title": "Session Peek",
+        "icon": "search",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      {
+        "id": "session-peek.show",
+        "title": "Session Peek: Search Sessions"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "session-peek.show",
+        "key": "Mod+Shift+P"
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "history:read" },
+    { "kind": "agent:launch" },
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "terminal:send" },
+    { "kind": "storage:own" }
+  ]
+}
