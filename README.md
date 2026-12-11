@@ -66,6 +66,7 @@ The worker also runs the `orca` CLI, because the plugin API has no calls for the
 - **Terminal output is screen text.** The reply is the newest 80 lines from the last line that echoes the prompt's first 40 characters, including the agent's interface drawn as text. If the echo is not found (a wrapped or slash-command prompt), you see the newest 80 lines.
 - **Multi-line prompts** are typed into terminals as-is; how an agent treats the newlines is up to its interface.
 - **Chats show their own title** as the tab name; a chat on another Orca host is not listed.
+- **A new chat appears after its first message.** Orca lists a chat tab as an agent only once it has started, so send a fresh chat one message in Orca before looking for it here.
 - **The watch keeps polling with the panel closed**, until the reply settles or the 10-minute limit.
 - **No guard against prompting your own session.** Orca does not tell a plugin which terminal is focused. Picking the session you are typing in sends to it.
 - **The shortcut runs a CLI command.** The plugin API cannot open a panel, so the command runs `orca plugin open local.session-peek --panel peek`. Installed under another key (for example from the plugin catalog), the shortcut fails; open the panel from the sidebar.
