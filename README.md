@@ -2,7 +2,7 @@
 
 An Orca plugin for a quick look at another agent session without leaving the one you are in.
 
-- **Search** every session in Orca's Agent Session History (Claude, Codex and the rest). The list filters as you type on title, agent, workspace and branch, newest first. Each row shows when it was last active and its live state, or "not running".
+- **Search** every session in Orca's Agent Session History (Claude, Codex and the rest), grouped by workspace, live sessions first. Each row reads like Orca's sidebar: the tab name in bold ("DESK", "API A"), then the workspace name and agent, then the session title. The box matches tab name, workspace name, title, agent and branch; a query that appears as a phrase ("api b") keeps only rows holding that phrase.
 - **Full text** (switch in the panel): searches session contents with `orca search` as you type (3+ characters).
 - **Prompt a live session.** Pick a session that runs in an Orca terminal: the panel shows its newest output and a prompt box. Send types the prompt into that terminal and presses Enter. Nothing is resumed and no tab opens; sessions that are not running cannot be picked.
 - **Read the reply** in the panel. It re-reads the terminal every 1.5 s until the agent stops working (done, or waiting on a person), for at most 10 minutes. Send a follow-up from the same box.
@@ -24,7 +24,7 @@ All of these are approved together when the plugin is enabled.
 | `terminal:send` | Type the prompt and press Enter (`terminal.sendText`) |
 | `terminal:read` | Read the reply (`terminal.read`) |
 
-It is a `trusted-worker` plugin: the worker is a Node process with your user's access. It runs the Orca CLI (`/Applications/Orca.app/Contents/Resources/bin/orca`, or `$ORCA_CLI`) for full-text search and to show the panel. It never starts, resumes or closes a session.
+It is a `trusted-worker` plugin: the worker is a Node process with your user's access. It runs the Orca CLI (`/Applications/Orca.app/Contents/Resources/bin/orca`, or `$ORCA_CLI`) for full-text search, to read tab names (`orca terminal list --include-visual-layouts`; the plugin API reports only pane titles) and to show the panel. It never starts, resumes or closes a session.
 
 ## Install
 

@@ -10,6 +10,8 @@ const row = (over: Partial<SessionRow>): SessionRow => ({
   workspaceName: null,
   branch: null,
   updatedAt: 0,
+  tabName: null,
+  workspaceKind: null,
   terminalId: null,
   terminalWorkspaceId: null,
   state: null,
@@ -35,4 +37,24 @@ test('matches title, agent, workspace and branch, case-insensitive', () => {
 test('every term must match', () => {
   assert.deepEqual(filterSessions(rows, 'web main').map((r) => r.sessionId), ['a'])
   assert.deepEqual(filterSessions(rows, 'web codex'), [])
+})
+
+const streams = [
+  row({ sessionId: 'desk', tabName: 'DESK', workspaceName: 'My Project', title: 'Refactor auth middleware', updatedAt: 5 }),
+  row({ sessionId: 'sb', tabName: 'API B', workspaceName: 'My Project', title: 'Add rate limits', updatedAt: 4 }),
+  row({ sessionId: 'sc', tabName: 'API C', workspaceName: 'My Project', title: 'Update dashboard API docs', updatedAt: 6 })
+]
+
+test('finds a session by its tab name', () => {
+  assert.deepEqual(filterSessions(streams, 'desk').map((r) => r.sessionId), ['desk'])
+  // "b" alone would also hit "dashboard": the whole phrase wins when some row holds it.
+  assert.deepEqual(filterSessions(streams, 'api  B').map((r) => r.sessionId), ['sb'])
+})
+
+test('finds sessions by workspace display name', () => {
+  assert.equal(filterSessions(streams, 'my project').length, 3)
+})
+
+test('falls back to all-terms matching when no row holds the phrase', () => {
+  assert.deepEqual(filterSessions(streams, 'project desk').map((r) => r.sessionId), ['desk'])
 })

@@ -7,7 +7,11 @@ export type SessionRow = {
   agent: string
   title: string
   workspaceId: string | null
+  /** Orca's display name for the workspace the terminal is in (else the session's own workspace). */
   workspaceName: string | null
+  workspaceKind: 'worktree' | 'folder' | null
+  /** The terminal's tab name as Will set it, cut at " - "; null when no terminal runs the session. */
+  tabName: string | null
   branch: string | null
   updatedAt: number
   /** The live Orca terminal running this session, or null when none does (not promptable). */

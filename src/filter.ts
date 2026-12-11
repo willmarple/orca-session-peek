@@ -1,18 +1,30 @@
 import type { SessionRow } from './protocol'
 
+function fields(row: SessionRow): string[] {
+  return [row.tabName ?? '', row.workspaceName ?? '', row.title, row.agent, row.branch ?? ''].map((f) =>
+    f.toLowerCase().replace(/\s+/g, ' ')
+  )
+}
+
 /**
- * Keeps rows where every whitespace-separated term appears (case-insensitive) in the title,
- * agent, workspace name or branch; newest first.
+ * Searches the tab name, workspace name, title, agent and branch, case-insensitive; newest first.
+ * When some row holds the whole query as a phrase ("api b" in "API B"), only those rows are
+ * kept; otherwise every whitespace-separated term must appear somewhere in the row.
  */
 export function filterSessions(rows: readonly SessionRow[], query: string): SessionRow[] {
-  const terms = query.toLowerCase().split(/\s+/).filter(Boolean)
-  const matches = terms.length
-    ? rows.filter((row) => {
-        const hay = [row.title, row.agent, row.workspaceName ?? '', row.branch ?? '']
-          .join('\n')
-          .toLowerCase()
+  const phrase = query.toLowerCase().replace(/\s+/g, ' ').trim()
+  let matches: SessionRow[]
+  if (!phrase) {
+    matches = [...rows]
+  } else {
+    matches = rows.filter((row) => fields(row).some((f) => f.includes(phrase)))
+    if (!matches.length) {
+      const terms = phrase.split(' ')
+      matches = rows.filter((row) => {
+        const hay = fields(row).join('\n')
         return terms.every((term) => hay.includes(term))
       })
-    : [...rows]
+    }
+  }
   return matches.sort((a, b) => b.updatedAt - a.updatedAt)
 }

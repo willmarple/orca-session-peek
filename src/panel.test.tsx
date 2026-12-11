@@ -4,7 +4,7 @@ import type { SessionRow } from './protocol'
 
 const row = (over: Partial<SessionRow>): SessionRow => ({
   sessionId: 's', agent: 'claude', title: 't', workspaceId: 'w', workspaceName: 'web', branch: null,
-  updatedAt: 1, terminalId: null, terminalWorkspaceId: null, state: null, ...over
+  updatedAt: 1, tabName: null, workspaceKind: null, terminalId: null, terminalWorkspaceId: null, state: null, ...over
 })
 const rows = [
   row({ sessionId: 'a', title: 'Fix login', terminalId: 't1', terminalWorkspaceId: 'w2', state: 'done', updatedAt: 2 }),

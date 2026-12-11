@@ -67,3 +67,37 @@ export async function showPanel(): Promise<void> {
   const parsed = JSON.parse(out) as { ok: boolean; error?: { message?: string } }
   if (!parsed.ok) throw new Error(parsed.error?.message ?? 'orca plugin open failed')
 }
+
+/**
+ * Terminal id -> the tab title the person set ("DESK", "API A"). The plugin host API reports only
+ * pane titles; `orca terminal list --include-visual-layouts` carries the tab names, keyed by the
+ * same terminal handles. Empty when the CLI fails.
+ */
+export async function tabTitles(): Promise<Map<string, string>> {
+  const titles = new Map<string, string>()
+  const out = await runCli(['terminal', 'list', '--json', '--include-visual-layouts'])
+  const parsed = JSON.parse(out) as { ok: boolean; result?: { visualLayouts?: unknown } }
+  if (!parsed.ok) throw new Error('orca terminal list failed')
+  const handles = (node: unknown, into: string[]): string[] => {
+    if (Array.isArray(node)) node.forEach((n) => handles(n, into))
+    else if (node && typeof node === 'object') {
+      const obj = node as Record<string, unknown>
+      if (typeof obj.handle === 'string') into.push(obj.handle)
+      for (const value of Object.values(obj)) if (value && typeof value === 'object') handles(value, into)
+    }
+    return into
+  }
+  const walk = (node: unknown): void => {
+    if (Array.isArray(node)) return node.forEach(walk)
+    if (!node || typeof node !== 'object') return
+    const obj = node as Record<string, unknown>
+    // A tab: has its own title and the panes under it.
+    if (typeof obj.tabId === 'string' && typeof obj.title === 'string' && 'panes' in obj) {
+      for (const handle of handles(obj.panes, [])) titles.set(handle, obj.title)
+      return
+    }
+    for (const value of Object.values(obj)) walk(value)
+  }
+  walk(parsed.result?.visualLayouts)
+  return titles
+}

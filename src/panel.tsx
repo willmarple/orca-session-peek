@@ -25,6 +25,7 @@ import {
   type PanelContext
 } from 'orca'
 import { filterSessions } from './filter'
+import { groupSessions, rowLabels } from './labels'
 import type { SessionRow } from './protocol'
 import type { WatchUpdate } from './watch'
 
@@ -51,6 +52,11 @@ const visible = derived(() => {
   if (read(fullTextOn) && hits) return hits
   return filterSessions(read(sessions) ?? [], read(query))
 })
+
+/** Live sessions first, then newest, so the cap never hides a live one behind old history. */
+function liveFirst(rows: readonly SessionRow[]): SessionRow[] {
+  return [...rows].sort((a, b) => Number(!!b.terminalId) - Number(!!a.terminalId) || b.updatedAt - a.updatedAt)
+}
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -159,22 +165,26 @@ function stateBadge(row: SessionRow) {
 }
 
 function SessionItem(row: SessionRow) {
-  const where = [row.agent, row.workspaceName, row.branch].filter(Boolean).join(' · ')
+  const label = rowLabels(row)
   return (
-    <ListItem
-      key={row.sessionId}
-      title={row.title || '(untitled)'}
-      icon="agent"
-      disabled={!row.terminalId}
-      onPress={() => pick(row)}
-    >
-      <Row gap="xs" wrap>
-        <Text muted size="xs" truncate>
-          {where}
+    <ListItem key={row.sessionId} icon="agent" disabled={!row.terminalId} onPress={() => pick(row)}>
+      <Row gap="xs" justify="between">
+        <Text weight="semibold" truncate>
+          {label.primary}
         </Text>
-        <RelativeTime at={row.updatedAt} format="short" muted />
         {stateBadge(row)}
       </Row>
+      <Row gap="xs" wrap>
+        <Text size="sm" truncate>
+          {label.secondary}
+        </Text>
+        <RelativeTime at={row.updatedAt} format="short" muted />
+      </Row>
+      {label.tertiary ? (
+        <Text muted size="xs" truncate>
+          {label.tertiary}
+        </Text>
+      ) : null}
       {row.snippet ? (
         <Text muted size="xs" truncate>
           {row.snippet}
@@ -196,14 +206,14 @@ function Conversation(row: SessionRow) {
   return (
     <Stack gap="sm">
       <Row justify="between">
-        <Heading level={3}>{row.title || row.sessionId}</Heading>
+        <Heading level={3}>{rowLabels(row).primary}</Heading>
         <Button size="sm" variant="ghost" icon="close" onPress={() => set(selected, null)}>
           Back
         </Button>
       </Row>
       <Row gap="xs">
         <Text muted size="xs">
-          {[row.agent, row.workspaceName].filter(Boolean).join(' · ')}
+          {rowLabels(row).secondary}
         </Text>
         {stateBadge(row)}
       </Row>
@@ -307,7 +317,13 @@ export default function Panel() {
           ) : rows.length === 0 ? (
             <EmptyState icon="search" title="No sessions match" />
           ) : (
-            <List label="Sessions">{rows.slice(0, SHOWN).map(SessionItem)}</List>
+            <Stack gap="sm">
+              {groupSessions(liveFirst(rows).slice(0, SHOWN)).map((group) => (
+                <List key={group.key} label={group.label}>
+                  {group.rows.map(SessionItem)}
+                </List>
+              ))}
+            </Stack>
           )}
           <Text muted size="xs">
             {rows.length > SHOWN ? `Showing ${SHOWN} of ${rows.length}. ` : ''}

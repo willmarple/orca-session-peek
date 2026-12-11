@@ -53,7 +53,29 @@ Object.assign(main.timing, {
     await new Promise((r) => setTimeout(r, 0))
   }
 })
-afterEach(() => setCliRunner())
+// Stands in for `orca terminal list --include-visual-layouts`: tab "API B" holds terminal t2.
+const LAYOUTS = JSON.stringify({
+  ok: true,
+  result: {
+    visualLayouts: [
+      {
+        worktreeId: 'w2',
+        root: {
+          type: 'group',
+          tabs: [
+            { tabId: 'tab2', title: 'API B - rate limits', panes: { type: 'split', children: [{ type: 'terminal', handle: 't2', tabId: 'tab2', title: 'pane title' }] } }
+          ]
+        }
+      }
+    ]
+  }
+})
+const stubCli = async (args: readonly string[]) => {
+  if (args[0] === 'terminal') return LAYOUTS
+  throw new Error(`unexpected CLI call ${args.join(' ')}`)
+}
+setCliRunner(stubCli)
+afterEach(() => setCliRunner(stubCli))
 
 test('maps each session to its live terminal across workspaces', async () => {
   const h = host(LIVE)
@@ -65,9 +87,24 @@ test('maps each session to its live terminal across workspaces', async () => {
   assert.equal(byId.s2.terminalWorkspaceId, 'w2')
   assert.equal(byId.s2.workspaceName, 'docs')
   assert.equal(byId.s3.terminalId, null) // not running: not promptable
+  // Tab name from the CLI layouts, cut at " - "; pane title when the CLI has no tab for it.
+  assert.equal(byId.s2.tabName, 'API B')
+  assert.equal(byId.s1.tabName, 't')
+  assert.equal(byId.s3.tabName, null)
+  assert.equal(byId.s2.workspaceKind, 'worktree')
   // Workspaces with no terminals are not asked.
   assert.deepEqual(h.callsOf('agents.list').map((p) => (p as { workspaceId: string }).workspaceId).sort(), ['w1', 'w2'])
   assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('falls back to pane titles when the CLI fails', async () => {
+  setCliRunner(async () => {
+    throw new Error('no cli')
+  })
+  const worker = await mountWorker(main, { host: host(LIVE) })
+  const { sessions } = await worker.request('sessions.list')
+  assert.equal(sessions.find((s) => s.sessionId === 's2')?.tabName, 't')
   await worker.deactivate()
 })
 
@@ -144,6 +181,7 @@ test('peek.read returns the newest output without sending', async () => {
 test('sessions.fulltext maps orca search hits onto live rows', async () => {
   let args: readonly string[] = []
   setCliRunner(async (a) => {
+    if (a[0] === 'terminal') return LAYOUTS
     args = a
     return JSON.stringify({
       ok: true,
@@ -161,6 +199,7 @@ test('sessions.fulltext maps orca search hits onto live rows', async () => {
   assert.deepEqual(args.slice(0, 3), ['search', '--query', 'peek'])
   assert.deepEqual(answer.sessions.map((s) => s.sessionId), ['s2', 'zz'])
   assert.equal(answer.sessions[0].terminalId, 't2')
+  assert.equal(answer.sessions[0].tabName, 'API B')
   assert.equal(answer.sessions[0].snippet, 'the [[peek]]')
   assert.equal(answer.sessions[1].terminalId, null)
   assert.equal(answer.sessions[1].workspaceName, 'proj')
@@ -168,7 +207,8 @@ test('sessions.fulltext maps orca search hits onto live rows', async () => {
 })
 
 test('sessions.fulltext reports a failed search instead of throwing', async () => {
-  setCliRunner(async () => {
+  setCliRunner(async (a) => {
+    if (a[0] === 'terminal') return LAYOUTS
     throw new Error('orca not found')
   })
   const worker = await mountWorker(main, { host: host(LIVE) })

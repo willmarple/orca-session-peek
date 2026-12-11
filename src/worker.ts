@@ -1,12 +1,13 @@
 // The plugin's worker: lists and searches sessions, maps each to the live Orca terminal running
 // it, sends a prompt into that terminal and reports the reply until the agent stops working.
 import type { OrcaWorkerApi } from 'orca/worker'
-import { fullTextSearch, showPanel } from './cli'
+import { fullTextSearch, showPanel, tabTitles } from './cli'
+import { cleanTabTitle } from './labels'
 import type { SessionRow } from './protocol'
 import { sendRefusal } from './rules'
 import { replyLines, watchReply, type AgentState } from './watch'
 
-export type LiveAgent = { terminalId: string; workspaceId: string; state: AgentState }
+export type LiveAgent = { terminalId: string; workspaceId: string; state: AgentState; paneTitle: string | null }
 
 /** Timing knobs; tests shrink them. */
 export const timing = {
@@ -35,12 +36,15 @@ export default function activate(orca: OrcaWorkerApi): void {
   const watches = new Map<string, number>()
   let watchSeq = 0
 
-  async function workspaces(): Promise<{ id: string; name: string; busy: boolean }[]> {
+  type Ws = { id: string; name: string; kind: 'worktree' | 'folder'; busy: boolean }
+
+  async function workspaces(): Promise<Ws[]> {
     try {
       const { workspaces } = await call('workspace.list', { includeStatus: true })
       return workspaces.map((ws) => ({
         id: ws.id,
         name: ws.name,
+        kind: ws.kind,
         busy: ws.status ? ws.status.terminalCount > 0 : true
       }))
     } catch (error) {
@@ -65,7 +69,12 @@ export default function activate(orca: OrcaWorkerApi): void {
           const wsId = workspaceId ?? (await call('workspace.readContext', {}))?.workspaceId ?? ''
           for (const agent of agents) {
             if (agent.sessionId && agent.terminalId) {
-              live.set(agent.sessionId, { terminalId: agent.terminalId, workspaceId: wsId, state: agent.state })
+              live.set(agent.sessionId, {
+                terminalId: agent.terminalId,
+                workspaceId: wsId,
+                state: agent.state,
+                paneTitle: agent.title
+              })
             }
           }
         } catch (error) {
@@ -77,22 +86,30 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   async function listSessions(): Promise<{ sessions: SessionRow[]; truncated: boolean }> {
-    const [{ sessions, truncated }, wsList] = await Promise.all([
+    const [{ sessions, truncated }, wsList, tabs] = await Promise.all([
       call('agent.listSessions', {}),
-      workspaces()
+      workspaces(),
+      tabTitles().catch((error: unknown) => {
+        orca.log(`tab titles unavailable, using pane titles: ${String(error)}`)
+        return new Map<string, string>()
+      })
     ])
-    const names = new Map(wsList.map((ws) => [ws.id, ws.name]))
+    const byId = new Map(wsList.map((ws) => [ws.id, ws]))
     const live = await liveAgents(wsList)
     return {
       truncated,
       sessions: sessions.map((s) => {
         const agent = live.get(s.sessionId)
+        // A live session is labelled by where its terminal is, which Will sees in the sidebar.
+        const ws = byId.get(agent?.workspaceId ?? '') ?? byId.get(s.workspaceId ?? '')
         return {
           sessionId: s.sessionId,
           agent: s.agent,
           title: s.title,
           workspaceId: s.workspaceId,
-          workspaceName: s.workspaceId ? (names.get(s.workspaceId) ?? null) : null,
+          workspaceName: ws?.name ?? null,
+          workspaceKind: ws?.kind ?? null,
+          tabName: agent ? cleanTabTitle(tabs.get(agent.terminalId) ?? agent.paneTitle) : null,
           branch: s.branch,
           updatedAt: s.updatedAt,
           terminalId: agent?.terminalId ?? null,
@@ -142,6 +159,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         title: base?.title ?? hit.title,
         workspaceId: base?.workspaceId ?? null,
         workspaceName: base?.workspaceName ?? (hit.cwd ? hit.cwd.split('/').pop() || null : null),
+        workspaceKind: base?.workspaceKind ?? null,
+        tabName: base?.tabName ?? null,
         branch: base?.branch ?? hit.branch ?? null,
         updatedAt: base?.updatedAt ?? (hit.updatedAt ? Date.parse(hit.updatedAt) : 0),
         terminalId: base?.terminalId ?? null,
