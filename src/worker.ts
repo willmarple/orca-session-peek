@@ -102,7 +102,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       truncated,
       sessions: sessions.map((s) => {
         const agent = live.get(s.sessionId)
-        // A live session is labelled by where its terminal is, which Will sees in the sidebar.
+        // A live session is labelled by where its terminal is, as shown in the sidebar.
         const ws = byId.get(agent?.workspaceId ?? '') ?? byId.get(s.workspaceId ?? '')
         return {
           sessionId: s.sessionId,
